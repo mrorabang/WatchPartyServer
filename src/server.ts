@@ -1,0 +1,854 @@
+import http from 'node:http';
+import express, { type Express } from 'express';
+import cors from 'cors';
+import { Server, type Socket } from 'socket.io';
+import { v4 as uuidv4 } from 'uuid';
+import {
+  DEFAULT_HOST_MIGRATION_GRACE_MS,
+  DEFAULT_MAX_PASSCODE_ATTEMPTS,
+  DEFAULT_PASSCODE_LOCK_MS,
+  DEFAULT_PASSCODE_WINDOW_MS,
+  MAX_ROOM_MEMBERS,
+  WatchPartyState,
+} from './state.js';
+import type {
+  ChatMessagePayload,
+  CreateRoomPayload,
+  HostChangeMoviePayload,
+  HostHeartbeatPayload,
+  HostModerationPayload,
+  JoinRoomPayload,
+  LeaveRoomPayload,
+  PingSyncPayload,
+  PlayerEventPayload,
+  RoomMember,
+  VoiceSignalPayload,
+  VoiceStatePayload,
+  WatchPartyRoom,
+  WatchPartyServerOptions,
+} from './types.js';
+
+interface SocketData {
+  userId?: string;
+  username?: string;
+  roomId?: string;
+}
+
+type WatchSocket = Socket<Record<string, any>, Record<string, any>, Record<string, any>, SocketData>;
+
+const PASSCODE_REGEX = /^\d{4}$/;
+
+export interface WatchPartyServerInstance {
+  app: Express;
+  httpServer: http.Server;
+  io: Server;
+  state: WatchPartyState;
+  listen: (port?: number) => Promise<number>;
+  close: () => Promise<void>;
+}
+
+export function createWatchPartyServer(
+  options: WatchPartyServerOptions = {}
+): WatchPartyServerInstance {
+  const hostMigrationGraceMs = options.hostMigrationGraceMs ?? DEFAULT_HOST_MIGRATION_GRACE_MS;
+  const passcodeWindowMs = options.passcodeWindowMs ?? DEFAULT_PASSCODE_WINDOW_MS;
+  const passcodeLockMs = options.passcodeLockMs ?? DEFAULT_PASSCODE_LOCK_MS;
+  const maxPasscodeAttempts = options.maxPasscodeAttempts ?? DEFAULT_MAX_PASSCODE_ATTEMPTS;
+
+  const state = new WatchPartyState();
+  const app = express();
+  app.use(cors({ origin: '*' }));
+  app.use(express.json());
+
+  // REST Endpoints
+  app.get('/health', (_req, res) => {
+    res.json({
+      status: 'ok',
+      uptime: process.uptime(),
+      activeRooms: state.roomsMap.size,
+      timestamp: Date.now(),
+    });
+  });
+
+  app.get('/api/rooms/public', (_req, res) => {
+    res.json({
+      rooms: state.getPublicRooms(),
+    });
+  });
+
+  app.get('/api/rooms/:roomId/info', (req, res) => {
+    const roomId = req.params.roomId?.toUpperCase();
+    const room = roomId ? state.roomsMap.get(roomId) : undefined;
+    if (!room) {
+      res.status(404).json({
+        error: 'ROOM_NOT_FOUND',
+        message: 'Room not found',
+      });
+      return;
+    }
+    res.json(state.serializeRoomInfo(room));
+  });
+
+  const httpServer = http.createServer(app);
+  const io = new Server(httpServer, {
+    cors: {
+      origin: '*',
+      methods: ['GET', 'POST'],
+    },
+  });
+
+  function clearHostTimer(room: WatchPartyRoom): void {
+    if (room.hostDisconnectTimer) {
+      clearTimeout(room.hostDisconnectTimer);
+      room.hostDisconnectTimer = null;
+    }
+    room.disconnectedHostId = null;
+  }
+
+  function destroyRoom(room: WatchPartyRoom, reason?: string): void {
+    clearHostTimer(room);
+    for (const member of room.members.values()) {
+      if (state.userActiveRoomMap.get(member.userId) === room.roomId) {
+        state.userActiveRoomMap.delete(member.userId);
+      }
+      const memberSocket = io.sockets.sockets.get(member.socketId) as WatchSocket | undefined;
+      if (memberSocket) {
+        memberSocket.leave(room.roomId);
+        if (memberSocket.data.roomId === room.roomId) {
+          memberSocket.data.roomId = undefined;
+        }
+      }
+    }
+    if (reason) {
+      io.to(room.roomId).emit('ROOM_CLOSED', { roomId: room.roomId, reason });
+    }
+    room.members.clear();
+    state.roomsMap.delete(room.roomId);
+  }
+
+  function removeMemberFromRoom(
+    userId: string,
+    roomId: string,
+    options: { migrateHostImmediately?: boolean; notifyLeave?: boolean } = {}
+  ): void {
+    const room = state.roomsMap.get(roomId);
+    if (!room) {
+      if (state.userActiveRoomMap.get(userId) === roomId) {
+        state.userActiveRoomMap.delete(userId);
+      }
+      return;
+    }
+
+    const member = room.members.get(userId);
+    if (!member) {
+      if (state.userActiveRoomMap.get(userId) === roomId) {
+        state.userActiveRoomMap.delete(userId);
+      }
+      return;
+    }
+
+    const memberSocket = io.sockets.sockets.get(member.socketId) as WatchSocket | undefined;
+    if (memberSocket) {
+      memberSocket.leave(roomId);
+      if (memberSocket.data.roomId === roomId) {
+        memberSocket.data.roomId = undefined;
+      }
+    }
+
+    room.members.delete(userId);
+    if (state.userActiveRoomMap.get(userId) === roomId) {
+      state.userActiveRoomMap.delete(userId);
+    }
+
+    if (room.members.size === 0) {
+      destroyRoom(room);
+      return;
+    }
+
+    if (options.notifyLeave !== false) {
+      io.to(roomId).emit('USER_LEFT', {
+        roomId,
+        userId,
+        username: member.username,
+        memberCount: room.members.size,
+      });
+      io.to(roomId).emit(
+        'NEW_MESSAGE',
+        state.createSystemMessage(roomId, `${member.username} đã rời phòng`)
+      );
+    }
+
+    if (room.hostId === userId && options.migrateHostImmediately !== false) {
+      clearHostTimer(room);
+      const nextHost = state.getEarliestRemainingMember(room);
+      if (nextHost) {
+        const oldHostId = room.hostId;
+        room.hostId = nextHost.userId;
+        io.to(roomId).emit('HOST_MIGRATED', {
+          roomId,
+          oldHostId,
+          newHostId: nextHost.userId,
+          newHostName: nextHost.username,
+        });
+        io.to(roomId).emit(
+          'NEW_MESSAGE',
+          state.createSystemMessage(roomId, `${nextHost.username} đã trở thành chủ phòng mới`)
+        );
+      } else {
+        destroyRoom(room);
+      }
+    }
+  }
+
+  function forceCloseOrLeaveUserRoom(userId: string, existingRoomId: string): void {
+    const existingRoom = state.roomsMap.get(existingRoomId);
+    if (!existingRoom) {
+      state.userActiveRoomMap.delete(userId);
+      return;
+    }
+    if (existingRoom.hostId === userId) {
+      // Host explicitly chose to close old room and create a new one
+      io.to(existingRoomId).emit('ROOM_CLOSED', {
+        roomId: existingRoomId,
+        reason: 'Host created a new room',
+      });
+      destroyRoom(existingRoom);
+    } else {
+      removeMemberFromRoom(userId, existingRoomId, {
+        migrateHostImmediately: true,
+        notifyLeave: true,
+      });
+    }
+  }
+
+  io.on('connection', (rawSocket) => {
+    const socket = rawSocket as WatchSocket;
+
+    socket.on('GET_LOBBY_ROOMS', (cb?: (res: { rooms: ReturnType<WatchPartyState['getPublicRooms']> }) => void) => {
+      const rooms = state.getPublicRooms();
+      socket.emit('LOBBY_ROOMS', { rooms });
+      if (typeof cb === 'function') {
+        cb({ rooms });
+      }
+    });
+
+    socket.on('CREATE_ROOM', (payload: CreateRoomPayload, cb?: (res: any) => void) => {
+      const {
+        userId,
+        username,
+        movieId,
+        episodeId,
+        movieTitle,
+        posterUrl,
+        streamUrl,
+        roomName,
+        visibility = 'PUBLIC',
+        passcode,
+        forceCloseOldRoom = false,
+      } = payload ?? {};
+
+      if (!userId || !username || !movieId || !roomName) {
+        const err = { code: 'INVALID_PAYLOAD', message: 'Missing required room fields' };
+        socket.emit('ROOM_ERROR', err);
+        if (typeof cb === 'function') cb({ error: err });
+        return;
+      }
+
+      if (visibility === 'PRIVATE' && (!passcode || !PASSCODE_REGEX.test(passcode))) {
+        const err = {
+          code: 'INVALID_PASSCODE_FORMAT',
+          message: 'Passcode must be a 4-digit number',
+        };
+        socket.emit('ROOM_ERROR', err);
+        if (typeof cb === 'function') cb({ error: err });
+        return;
+      }
+
+      const existingRoomId = state.userActiveRoomMap.get(userId);
+      if (existingRoomId && state.roomsMap.has(existingRoomId)) {
+        if (!forceCloseOldRoom) {
+          const err = {
+            code: 'ALREADY_HAS_ROOM',
+            existingRoomId,
+            message: 'You already have an active room',
+          };
+          socket.emit('ROOM_ERROR', err);
+          if (typeof cb === 'function') cb({ error: err });
+          return;
+        }
+        forceCloseOrLeaveUserRoom(userId, existingRoomId);
+      } else if (existingRoomId) {
+        state.userActiveRoomMap.delete(userId);
+      }
+
+      const roomId = state.generateRoomId();
+      const now = Date.now();
+      const hostMember: RoomMember = {
+        userId,
+        username,
+        socketId: socket.id,
+        isMuted: false,
+        isForceMuted: false,
+        isSpeaking: false,
+        joinedAt: now,
+      };
+
+      const room: WatchPartyRoom = {
+        roomId,
+        roomName: roomName.trim(),
+        hostId: userId,
+        movieId,
+        episodeId,
+        movieTitle,
+        posterUrl,
+        streamUrl,
+        visibility,
+        passcode: visibility === 'PRIVATE' ? passcode : undefined,
+        savedTime: 0,
+        isPlaying: false,
+        lastUpdatedAt: now,
+        stateVersion: 1,
+        maxMembers: MAX_ROOM_MEMBERS,
+        members: new Map([[userId, hostMember]]),
+        kickedUsers: new Set(),
+        failedPasscodeAttempts: new Map(),
+        hostDisconnectTimer: null,
+        disconnectedHostId: null,
+        createdAt: now,
+      };
+
+      state.roomsMap.set(roomId, room);
+      state.userActiveRoomMap.set(userId, roomId);
+
+      socket.data.userId = userId;
+      socket.data.username = username;
+      socket.data.roomId = roomId;
+      socket.join(roomId);
+
+      const response = {
+        room: state.serializeRoomForMember(room),
+        projectedCurrentTime: 0,
+        serverTimestamp: now,
+      };
+
+      socket.emit('ROOM_CREATED', response);
+      if (typeof cb === 'function') cb(response);
+    });
+
+    socket.on('JOIN_ROOM', (payload: JoinRoomPayload, cb?: (res: any) => void) => {
+      const { userId, username, passcode } = payload ?? {};
+      const roomId = payload?.roomId?.trim().toUpperCase();
+
+      if (!userId || !username || !roomId) {
+        const err = { code: 'INVALID_PAYLOAD', message: 'Missing userId, username, or roomId' };
+        socket.emit('ROOM_ERROR', err);
+        if (typeof cb === 'function') cb({ error: err });
+        return;
+      }
+
+      const room = state.roomsMap.get(roomId);
+      if (!room) {
+        const err = { code: 'ROOM_NOT_FOUND', message: 'Room not found' };
+        socket.emit('ROOM_ERROR', err);
+        if (typeof cb === 'function') cb({ error: err });
+        return;
+      }
+
+      if (room.kickedUsers.has(userId)) {
+        const err = { code: 'KICKED_FROM_ROOM', message: 'You have been kicked from this room' };
+        socket.emit('ROOM_ERROR', err);
+        if (typeof cb === 'function') cb({ error: err });
+        return;
+      }
+
+      const existingMember = room.members.get(userId);
+      const isReconnect = Boolean(existingMember);
+
+      if (!isReconnect) {
+        // Atomic capacity check
+        if (room.members.size >= room.maxMembers) {
+          const err = { code: 'ROOM_FULL', message: 'Room is full (max 5 members)' };
+          socket.emit('ROOM_ERROR', err);
+          if (typeof cb === 'function') cb({ error: err });
+          return;
+        }
+
+        // Private passcode & rate-limit check
+        if (room.visibility === 'PRIVATE') {
+          const rateCheck = state.isPasscodeRateLimited(room, userId);
+          if (rateCheck.limited) {
+            const err = {
+              code: 'RATE_LIMITED',
+              message: 'Too many wrong passcode attempts. Locked for 60 seconds.',
+              retryAfterMs: rateCheck.retryAfterMs,
+            };
+            socket.emit('ROOM_ERROR', err);
+            if (typeof cb === 'function') cb({ error: err });
+            return;
+          }
+
+          if (!passcode || passcode !== room.passcode) {
+            const attemptResult = state.recordFailedPasscodeAttempt(
+              room,
+              userId,
+              passcodeWindowMs,
+              passcodeLockMs,
+              maxPasscodeAttempts
+            );
+            const err = attemptResult.locked
+              ? {
+                  code: 'RATE_LIMITED',
+                  message: 'Too many wrong passcode attempts. Locked for 60 seconds.',
+                  retryAfterMs: attemptResult.retryAfterMs,
+                }
+              : {
+                  code: 'INVALID_PASSCODE',
+                  message: 'Invalid passcode',
+                };
+            socket.emit('ROOM_ERROR', err);
+            if (typeof cb === 'function') cb({ error: err });
+            return;
+          }
+
+          state.clearPasscodeAttempts(room, userId);
+        }
+
+        // Auto-leave previous room A before joining room B
+        const previousRoomId = state.userActiveRoomMap.get(userId);
+        if (previousRoomId && previousRoomId !== roomId) {
+          removeMemberFromRoom(userId, previousRoomId, {
+            migrateHostImmediately: true,
+            notifyLeave: true,
+          });
+        }
+      }
+
+      const now = Date.now();
+      let member: RoomMember;
+
+      if (existingMember) {
+        existingMember.socketId = socket.id;
+        existingMember.username = username || existingMember.username;
+        member = existingMember;
+
+        if (room.hostId === userId && room.disconnectedHostId === userId) {
+          clearHostTimer(room);
+        }
+      } else {
+        member = {
+          userId,
+          username,
+          socketId: socket.id,
+          isMuted: false,
+          isForceMuted: false,
+          isSpeaking: false,
+          joinedAt: now,
+        };
+        room.members.set(userId, member);
+      }
+
+      state.userActiveRoomMap.set(userId, roomId);
+      socket.data.userId = userId;
+      socket.data.username = username;
+      socket.data.roomId = roomId;
+      socket.join(roomId);
+
+      // Zero-Disruption Unicast Join:
+      // Send ROOM_STATE ONLY to the joining socket. NEVER emit PAUSE or SEEK to existing viewers.
+      const projectedCurrentTime = state.computeProjectedTime(room, now);
+      const roomStatePayload = {
+        room: state.serializeRoomForMember(room),
+        projectedCurrentTime,
+        serverTimestamp: now,
+      };
+      socket.emit('ROOM_STATE', roomStatePayload);
+      if (typeof cb === 'function') cb(roomStatePayload);
+
+      if (!isReconnect) {
+        socket.to(roomId).emit('USER_JOINED', {
+          roomId,
+          member,
+          memberCount: room.members.size,
+        });
+        socket.to(roomId).emit(
+          'NEW_MESSAGE',
+          state.createSystemMessage(roomId, `${username} đã tham gia phòng`)
+        );
+      }
+    });
+
+    socket.on('LEAVE_ROOM', (payload?: LeaveRoomPayload) => {
+      const userId = socket.data.userId;
+      const roomId = payload?.roomId?.trim().toUpperCase() || socket.data.roomId;
+      if (!userId || !roomId) return;
+
+      removeMemberFromRoom(userId, roomId, {
+        migrateHostImmediately: true,
+        notifyLeave: true,
+      });
+    });
+
+    socket.on('PLAYER_EVENT', (payload: PlayerEventPayload) => {
+      const userId = socket.data.userId;
+      const roomId = payload?.roomId?.trim().toUpperCase();
+      if (!userId || !roomId) return;
+
+      const room = state.roomsMap.get(roomId);
+      if (!room) return;
+
+      if (room.hostId !== userId) {
+        socket.emit('ROOM_ERROR', {
+          code: 'NOT_HOST',
+          message: 'Only the host can control playback',
+        });
+        return;
+      }
+
+      const now = Date.now();
+      room.savedTime = typeof payload.currentTime === 'number' ? payload.currentTime : room.savedTime;
+      if (payload.type === 'PLAY') {
+        room.isPlaying = true;
+      } else if (payload.type === 'PAUSE') {
+        room.isPlaying = false;
+      }
+      room.lastUpdatedAt = now;
+      room.stateVersion += 1;
+
+      socket.to(roomId).emit('SYNC_PLAYER', {
+        roomId,
+        type: payload.type,
+        currentTime: room.savedTime,
+        isPlaying: room.isPlaying,
+        stateVersion: room.stateVersion,
+        hostId: room.hostId,
+        clientTimestamp: payload.clientTimestamp,
+        serverTimestamp: now,
+      });
+    });
+
+    socket.on('HOST_CHANGE_MOVIE', (payload: HostChangeMoviePayload) => {
+      const userId = socket.data.userId;
+      const roomId = payload?.roomId?.trim().toUpperCase();
+      if (!userId || !roomId) return;
+
+      const room = state.roomsMap.get(roomId);
+      if (!room) return;
+
+      if (room.hostId !== userId) {
+        socket.emit('ROOM_ERROR', {
+          code: 'NOT_HOST',
+          message: 'Only the host can change the movie',
+        });
+        return;
+      }
+
+      const now = Date.now();
+      room.movieId = payload.newMovieId;
+      room.episodeId = payload.episodeId;
+      room.movieTitle = payload.movieTitle;
+      room.posterUrl = payload.posterUrl;
+      room.streamUrl = payload.streamUrl;
+      room.savedTime = 0;
+      room.isPlaying = true;
+      room.lastUpdatedAt = now;
+      room.stateVersion += 1;
+
+      io.to(roomId).emit('MOVIE_CHANGED', {
+        roomId,
+        movieId: room.movieId,
+        episodeId: room.episodeId,
+        movieTitle: room.movieTitle,
+        posterUrl: room.posterUrl,
+        streamUrl: room.streamUrl,
+        savedTime: 0,
+        isPlaying: true,
+        stateVersion: room.stateVersion,
+        serverTimestamp: now,
+      });
+
+      const titleLabel = room.movieTitle || room.movieId;
+      io.to(roomId).emit(
+        'NEW_MESSAGE',
+        state.createSystemMessage(roomId, `Chủ phòng đã chuyển sang: ${titleLabel}`)
+      );
+    });
+
+    socket.on('HOST_MODERATION', (payload: HostModerationPayload) => {
+      const userId = socket.data.userId;
+      const roomId = payload?.roomId?.trim().toUpperCase();
+      const { targetUserId, action } = payload ?? {};
+      if (!userId || !roomId || !targetUserId || !action) return;
+
+      const room = state.roomsMap.get(roomId);
+      if (!room) return;
+
+      if (room.hostId !== userId) {
+        socket.emit('ROOM_ERROR', {
+          code: 'NOT_HOST',
+          message: 'Only the host can moderate members',
+        });
+        return;
+      }
+
+      const target = room.members.get(targetUserId);
+      if (!target) return;
+
+      switch (action) {
+        case 'MUTE_MIC': {
+          target.isForceMuted = true;
+          target.isMuted = true;
+          target.isSpeaking = false;
+          io.to(roomId).emit('MODERATION_APPLIED', {
+            roomId,
+            targetUserId,
+            action: 'MUTE_MIC',
+            byUserId: userId,
+          });
+          io.to(roomId).emit('USER_VOICE_STATE', {
+            userId: targetUserId,
+            isMuted: true,
+            isForceMuted: true,
+            isSpeaking: false,
+          });
+          break;
+        }
+        case 'UNMUTE_MIC': {
+          target.isForceMuted = false;
+          io.to(roomId).emit('MODERATION_APPLIED', {
+            roomId,
+            targetUserId,
+            action: 'UNMUTE_MIC',
+            byUserId: userId,
+          });
+          io.to(roomId).emit('USER_VOICE_STATE', {
+            userId: targetUserId,
+            isMuted: target.isMuted,
+            isForceMuted: false,
+            isSpeaking: target.isSpeaking,
+          });
+          break;
+        }
+        case 'KICK': {
+          if (targetUserId === userId) return;
+          const targetSocket = io.sockets.sockets.get(target.socketId) as WatchSocket | undefined;
+
+          room.kickedUsers.add(targetUserId);
+          room.members.delete(targetUserId);
+          if (state.userActiveRoomMap.get(targetUserId) === roomId) {
+            state.userActiveRoomMap.delete(targetUserId);
+          }
+
+          const moderationPayload = {
+            roomId,
+            targetUserId,
+            action: 'KICK' as const,
+            byUserId: userId,
+            memberCount: room.members.size,
+          };
+
+          if (targetSocket) {
+            targetSocket.emit('MODERATION_APPLIED', moderationPayload);
+            targetSocket.leave(roomId);
+            if (targetSocket.data.roomId === roomId) {
+              targetSocket.data.roomId = undefined;
+            }
+          }
+
+          io.to(roomId).emit('MODERATION_APPLIED', moderationPayload);
+          io.to(roomId).emit('VOICE_PEER_DISCONNECT', {
+            roomId,
+            userId: targetUserId,
+          });
+          io.to(roomId).emit(
+            'NEW_MESSAGE',
+            state.createSystemMessage(roomId, `${target.username} đã bị mời ra khỏi phòng`)
+          );
+          break;
+        }
+        case 'TRANSFER_HOST': {
+          if (targetUserId === userId) return;
+          const oldHostId = room.hostId;
+          room.hostId = targetUserId;
+          clearHostTimer(room);
+
+          io.to(roomId).emit('MODERATION_APPLIED', {
+            roomId,
+            targetUserId,
+            action: 'TRANSFER_HOST',
+            byUserId: oldHostId,
+          });
+          io.to(roomId).emit('HOST_MIGRATED', {
+            roomId,
+            oldHostId,
+            newHostId: targetUserId,
+            newHostName: target.username,
+          });
+          io.to(roomId).emit(
+            'NEW_MESSAGE',
+            state.createSystemMessage(roomId, `${target.username} đã được chuyển quyền chủ phòng`)
+          );
+          break;
+        }
+      }
+    });
+
+    socket.on('HOST_HEARTBEAT', (payload: HostHeartbeatPayload) => {
+      const userId = socket.data.userId;
+      const roomId = payload?.roomId?.trim().toUpperCase();
+      if (!userId || !roomId) return;
+
+      const room = state.roomsMap.get(roomId);
+      if (!room || room.hostId !== userId) return;
+
+      if (typeof payload.currentTime === 'number') {
+        room.savedTime = payload.currentTime;
+      }
+      if (typeof payload.isPlaying === 'boolean') {
+        room.isPlaying = payload.isPlaying;
+      }
+      room.lastUpdatedAt = Date.now();
+    });
+
+    socket.on('CHAT_MESSAGE', (payload: ChatMessagePayload) => {
+      const userId = socket.data.userId;
+      const roomId = payload?.roomId?.trim().toUpperCase() || socket.data.roomId;
+      if (!userId || !roomId || !payload?.content) return;
+
+      const room = state.roomsMap.get(roomId);
+      const member = room?.members.get(userId);
+      if (!room || !member) return;
+
+      const message = {
+        id: uuidv4(),
+        roomId,
+        type: payload.type === 'REACTION' ? ('REACTION' as const) : ('TEXT' as const),
+        content: payload.content,
+        senderId: member.userId,
+        senderName: member.username,
+        timestamp: Date.now(),
+      };
+
+      io.to(roomId).emit('NEW_MESSAGE', message);
+    });
+
+    socket.on('PING_SYNC', (payload: PingSyncPayload, cb?: (res: any) => void) => {
+      const reply = {
+        clientSentAt: payload?.clientSentAt ?? Date.now(),
+        serverTimestamp: Date.now(),
+      };
+      socket.emit('PONG_SYNC', reply);
+      if (typeof cb === 'function') {
+        cb(reply);
+      }
+    });
+
+    socket.on('VOICE_STATE', (payload: VoiceStatePayload) => {
+      const userId = socket.data.userId;
+      const roomId = payload?.roomId?.trim().toUpperCase() || socket.data.roomId;
+      if (!userId || !roomId) return;
+
+      const room = state.roomsMap.get(roomId);
+      const member = room?.members.get(userId);
+      if (!room || !member) return;
+
+      if (member.isForceMuted) {
+        member.isMuted = true;
+        member.isSpeaking = false;
+      } else {
+        member.isMuted = Boolean(payload.isMuted);
+        member.isSpeaking = member.isMuted ? false : Boolean(payload.isSpeaking);
+      }
+
+      io.to(roomId).emit('USER_VOICE_STATE', {
+        userId: member.userId,
+        isMuted: member.isMuted,
+        isForceMuted: member.isForceMuted,
+        isSpeaking: member.isSpeaking,
+      });
+    });
+
+    socket.on('VOICE_SIGNAL', (payload: VoiceSignalPayload) => {
+      const userId = socket.data.userId;
+      const roomId = payload?.roomId?.trim().toUpperCase() || socket.data.roomId;
+      const targetUserId = payload?.targetUserId;
+      if (!userId || !roomId || !targetUserId) return;
+
+      const room = state.roomsMap.get(roomId);
+      if (!room || !room.members.has(userId)) return;
+
+      const targetMember = room.members.get(targetUserId);
+      if (!targetMember) return;
+
+      io.to(targetMember.socketId).emit('VOICE_SIGNAL', {
+        roomId,
+        fromUserId: userId,
+        targetUserId,
+        signal: payload.signal,
+      });
+    });
+
+    socket.on('disconnect', () => {
+      const userId = socket.data.userId;
+      const roomId = socket.data.roomId;
+      if (!userId || !roomId) return;
+
+      const room = state.roomsMap.get(roomId);
+      if (!room) return;
+
+      const member = room.members.get(userId);
+      if (!member || member.socketId !== socket.id) {
+        // Member already reconnected with a newer socket
+        return;
+      }
+
+      if (room.hostId === userId) {
+        // Host disconnected: wait grace period (15s default) for reconnect
+        clearHostTimer(room);
+        room.disconnectedHostId = userId;
+        room.hostDisconnectTimer = setTimeout(() => {
+          room.hostDisconnectTimer = null;
+          if (!state.roomsMap.has(roomId)) return;
+          if (room.disconnectedHostId !== userId) return;
+          removeMemberFromRoom(userId, roomId, {
+            migrateHostImmediately: true,
+            notifyLeave: true,
+          });
+        }, hostMigrationGraceMs);
+      } else {
+        removeMemberFromRoom(userId, roomId, {
+          migrateHostImmediately: false,
+          notifyLeave: true,
+        });
+      }
+    });
+  });
+
+  function listen(port = Number(process.env.PORT) || 4000): Promise<number> {
+    return new Promise((resolve) => {
+      httpServer.listen(port, () => {
+        const addr = httpServer.address();
+        const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+        resolve(boundPort);
+      });
+    });
+  }
+
+  function close(): Promise<void> {
+    for (const room of state.roomsMap.values()) {
+      clearHostTimer(room);
+    }
+    state.roomsMap.clear();
+    state.userActiveRoomMap.clear();
+    return new Promise((resolve, reject) => {
+      io.close((err) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve();
+      });
+    });
+  }
+
+  return { app, httpServer, io, state, listen, close };
+}
