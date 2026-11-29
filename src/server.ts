@@ -725,6 +725,8 @@ export function createWatchPartyServer(
         content: payload.content,
         senderId: member.userId,
         senderName: member.username,
+        userId: member.userId,
+        username: member.username,
         timestamp: Date.now(),
       };
 

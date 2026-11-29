@@ -109,9 +109,7 @@ export class WatchPartyState {
   getPublicRooms(): PublicRoomSummary[] {
     const result: PublicRoomSummary[] = [];
     for (const room of this.roomsMap.values()) {
-      if (room.visibility === 'PUBLIC') {
-        result.push(this.serializeRoomForLobby(room));
-      }
+      result.push(this.serializeRoomForLobby(room));
     }
     result.sort((a, b) => b.createdAt - a.createdAt);
     return result;
