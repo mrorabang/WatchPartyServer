@@ -76,6 +76,68 @@ export function createWatchPartyServer(
     });
   });
 
+  // Dynamic WebRTC ICE servers (Cloudflare TURN with 12h cache + STUN fallback)
+  const fallbackIceServers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ];
+  let cachedTurnServers: { iceServers: unknown[]; expiresAt: number } | null = null;
+
+  app.get('/api/ice-servers', async (_req, res) => {
+    const turnKeyId = process.env.CLOUDFLARE_TURN_KEY_ID?.trim();
+    const turnApiToken = process.env.CLOUDFLARE_TURN_API_TOKEN?.trim();
+
+    if (!turnKeyId || !turnApiToken) {
+      res.json({ iceServers: fallbackIceServers, source: 'stun-fallback' });
+      return;
+    }
+
+    const now = Date.now();
+    if (cachedTurnServers && cachedTurnServers.expiresAt > now) {
+      res.json({ iceServers: cachedTurnServers.iceServers, source: 'cloudflare-cache' });
+      return;
+    }
+
+    try {
+      const cfResp = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(turnKeyId)}/credentials/generate-ice-servers`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${turnApiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ttl: 86400 }),
+        }
+      );
+
+      if (!cfResp.ok) {
+        throw new Error(`Cloudflare TURN HTTP ${cfResp.status}`);
+      }
+
+      const data = (await cfResp.json()) as { iceServers?: unknown };
+      const rawServers = Array.isArray(data.iceServers)
+        ? data.iceServers
+        : data.iceServers
+          ? [data.iceServers]
+          : [];
+
+      if (rawServers.length > 0) {
+        const merged = [...rawServers, ...fallbackIceServers];
+        cachedTurnServers = {
+          iceServers: merged,
+          expiresAt: now + 12 * 60 * 60 * 1000, // 12 hours
+        };
+        res.json({ iceServers: merged, source: 'cloudflare' });
+        return;
+      }
+    } catch (err) {
+      console.warn('[WatchPartyServer] Cloudflare TURN fetch failed, falling back to STUN:', err);
+    }
+
+    res.json({ iceServers: fallbackIceServers, source: 'stun-fallback' });
+  });
+
   app.get('/api/rooms/:roomId/info', (req, res) => {
     const roomId = req.params.roomId?.toUpperCase();
     const room = roomId ? state.roomsMap.get(roomId) : undefined;
