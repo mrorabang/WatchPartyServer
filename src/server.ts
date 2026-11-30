@@ -107,6 +107,89 @@ export function createWatchPartyServer(
     });
   });
 
+  // Resolve direct .mp4 / .m3u8 stream from topxx.vip embed players (xhub.network -> embed.streamxx.net)
+  // so Watch Party can play with native synced player (second-by-second sync) instead of iframe.
+  app.get('/api/topxx/resolve-stream', async (req, res) => {
+    const rawUrl = (req.query.url as string | undefined)?.trim() || '';
+    if (!rawUrl) {
+      res.status(400).json({ error: 'MISSING_URL' });
+      return;
+    }
+
+    let parsedInput: URL;
+    try {
+      parsedInput = new URL(rawUrl);
+    } catch {
+      res.status(400).json({ error: 'INVALID_URL' });
+      return;
+    }
+
+    const host = parsedInput.hostname.toLowerCase();
+    const isAllowedSource =
+      parsedInput.protocol === 'https:' &&
+      (host === 'xhub.network' ||
+        host.endsWith('.xhub.network') ||
+        host === 'streamxx.net' ||
+        host.endsWith('.streamxx.net'));
+
+    if (!isAllowedSource) {
+      res.status(403).json({ error: 'UNSUPPORTED_HOST' });
+      return;
+    }
+
+    try {
+      const pageResp = await fetch(rawUrl, {
+        redirect: 'follow',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          Referer: 'https://topxx.vip/',
+        },
+      });
+      if (!pageResp.ok) {
+        res.status(502).json({ error: `UPSTREAM_${pageResp.status}`, embedUrl: rawUrl });
+        return;
+      }
+
+      const html = await pageResp.text();
+      const extractConfigField = (key: string): string => {
+        const re = new RegExp(`${key}\\s*:\\s*"([^"]+)"`, 'i');
+        const m = re.exec(html);
+        if (!m || !m[1]) return '';
+        return m[1]
+          .replace(/\\\//g, '/')
+          .replace(/\\u0026/gi, '&')
+          .trim();
+      };
+
+      const storageUrl = extractConfigField('storage_url');
+      const hlsUrl = extractConfigField('hls_url');
+      const cdnStreamingUrl = extractConfigField('cdn_streaming_url');
+      const hlsFallbackUrl = extractConfigField('hls_fallback_url');
+
+      const directMp4 = [storageUrl, hlsUrl, cdnStreamingUrl].find((u) =>
+        u.toLowerCase().includes('.mp4')
+      );
+      const directM3u8 = [cdnStreamingUrl, hlsUrl, hlsFallbackUrl].find((u) =>
+        u.toLowerCase().includes('.m3u8')
+      );
+
+      const streamUrl = directMp4 || directM3u8 || '';
+      res.json({
+        streamUrl,
+        mp4Url: directMp4 || '',
+        m3u8Url: directM3u8 || '',
+        embedUrl: pageResp.url || rawUrl,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: 'RESOLVE_FAILED',
+        message: String(err),
+        embedUrl: rawUrl,
+      });
+    }
+  });
+
   app.get('/api/rooms/public', (_req, res) => {
     res.json({
       rooms: state.getPublicRooms(),
