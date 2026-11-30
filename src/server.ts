@@ -61,6 +61,29 @@ export function createWatchPartyServer(
   app.use(cors({ origin: '*' }));
   app.use(express.json());
 
+  // In-memory ring buffer for Voice Chat & Room diagnostics (readable via GET /api/debug/voice-logs)
+  interface VoiceLogEntry {
+    ts: string;
+    roomId: string;
+    event: string;
+    detail: string;
+  }
+  const MAX_VOICE_LOGS = 250;
+  const voiceLogs: VoiceLogEntry[] = [];
+  const logVoice = (roomId: string, event: string, detail: string): void => {
+    const entry: VoiceLogEntry = {
+      ts: new Date().toISOString(),
+      roomId: roomId || '-',
+      event,
+      detail,
+    };
+    voiceLogs.push(entry);
+    if (voiceLogs.length > MAX_VOICE_LOGS) {
+      voiceLogs.shift();
+    }
+    console.log(`[VoiceLog] [${entry.ts}] [${entry.roomId}] ${entry.event}: ${entry.detail}`);
+  };
+
   // REST Endpoints
   app.get('/health', (_req, res) => {
     res.json({
@@ -68,6 +91,19 @@ export function createWatchPartyServer(
       uptime: process.uptime(),
       activeRooms: state.roomsMap.size,
       timestamp: Date.now(),
+    });
+  });
+
+  app.get('/api/debug/voice-logs', (req, res) => {
+    const roomFilter = (req.query.roomId as string | undefined)?.trim().toUpperCase();
+    const limit = Math.min(MAX_VOICE_LOGS, Math.max(1, Number(req.query.limit) || 120));
+    const filtered = roomFilter
+      ? voiceLogs.filter((e) => e.roomId === roomFilter)
+      : voiceLogs;
+    res.json({
+      activeRooms: state.roomsMap.size,
+      totalBuffered: voiceLogs.length,
+      logs: filtered.slice(-limit),
     });
   });
 
@@ -129,10 +165,12 @@ export function createWatchPartyServer(
           iceServers: merged,
           expiresAt: now + 12 * 60 * 60 * 1000, // 12 hours
         };
+        logVoice('-', 'ICE_SERVERS', `fetched fresh Cloudflare TURN (${rawServers.length} entries)`);
         res.json({ iceServers: merged, source: 'cloudflare' });
         return;
       }
     } catch (err) {
+      logVoice('-', 'ICE_SERVERS_ERROR', `Cloudflare TURN failed: ${String(err)}`);
       console.warn('[WatchPartyServer] Cloudflare TURN fetch failed, falling back to STUN:', err);
     }
 
@@ -655,7 +693,20 @@ export function createWatchPartyServer(
       socket.emit('ROOM_STATE', roomStatePayload);
       if (typeof cb === 'function') cb(roomStatePayload);
 
-      if (!isReconnect) {
+      logVoice(
+        roomId,
+        isReconnect ? 'REJOIN_ROOM' : 'JOIN_ROOM',
+        `user=${username}(${userId}) sock=${socket.id} members=${room.members.size}`
+      );
+
+      if (isReconnect) {
+        // Báo các thành viên khác reset peer cũ của user vừa reconnect để bắt tay voice mới sạch sẽ
+        socket.to(roomId).emit('VOICE_PEER_DISCONNECT', {
+          roomId,
+          userId,
+          reason: 'RECONNECT',
+        });
+      } else {
         socket.to(roomId).emit('USER_JOINED', {
           roomId,
           member,
@@ -954,6 +1005,12 @@ export function createWatchPartyServer(
         member.isSpeaking = member.isMuted ? false : Boolean(payload.isSpeaking);
       }
 
+      logVoice(
+        roomId,
+        'VOICE_STATE',
+        `user=${member.username}(${member.userId}) muted=${member.isMuted} speaking=${member.isSpeaking} forceMuted=${member.isForceMuted}`
+      );
+
       io.to(roomId).emit('USER_VOICE_STATE', {
         roomId,
         userId: member.userId,
@@ -967,13 +1024,35 @@ export function createWatchPartyServer(
       const userId = socket.data.userId;
       const roomId = payload?.roomId?.trim().toUpperCase() || socket.data.roomId;
       const targetUserId = payload?.targetUserId;
-      if (!userId || !roomId || !targetUserId) return;
+      if (!userId || !roomId || !targetUserId) {
+        logVoice(roomId || '-', 'VOICE_SIGNAL_DROP', `missing fields from=${userId} to=${targetUserId}`);
+        return;
+      }
 
       const room = state.roomsMap.get(roomId);
-      if (!room || !room.members.has(userId)) return;
+      if (!room || !room.members.has(userId)) {
+        logVoice(roomId, 'VOICE_SIGNAL_DROP', `sender_not_in_room from=${userId} to=${targetUserId}`);
+        return;
+      }
 
       const targetMember = room.members.get(targetUserId);
-      if (!targetMember) return;
+      if (!targetMember) {
+        logVoice(roomId, 'VOICE_SIGNAL_DROP', `target_not_found from=${userId} to=${targetUserId}`);
+        return;
+      }
+
+      const sig = payload.signal as { type?: string; candidate?: { candidate?: string } } | undefined;
+      const sigType = sig?.type || 'unknown';
+      if (sigType === 'candidate') {
+        const candStr = sig?.candidate?.candidate || '';
+        const typMatch = /\btyp\s+(host|srflx|prflx|relay)\b/.exec(candStr);
+        const candType = typMatch ? typMatch[1] : 'empty';
+        if (candType === 'relay' || candType === 'srflx') {
+          logVoice(roomId, 'VOICE_ICE', `${userId} -> ${targetUserId} (${candType})`);
+        }
+      } else {
+        logVoice(roomId, 'VOICE_SIGNAL', `${sigType.toUpperCase()} ${userId} -> ${targetUserId} (targetSock=${targetMember.socketId})`);
+      }
 
       io.to(targetMember.socketId).emit('VOICE_SIGNAL', {
         roomId,
@@ -996,6 +1075,12 @@ export function createWatchPartyServer(
         // Member already reconnected with a newer socket
         return;
       }
+
+      logVoice(
+        roomId,
+        'DISCONNECT',
+        `user=${member.username}(${userId}) role=${room.hostId === userId ? 'HOST' : 'VIEWER'} sock=${socket.id} graceMs=${room.hostId === userId ? hostMigrationGraceMs : viewerDisconnectGraceMs}`
+      );
 
       if (room.hostId === userId) {
         // Host disconnected: wait grace period (15s default) for reconnect
