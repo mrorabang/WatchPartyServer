@@ -1,5 +1,5 @@
 import http from 'node:http';
-import express, { type Express } from 'express';
+import express, { type Express, type Request, type Response, type NextFunction } from 'express';
 import cors from 'cors';
 import { Server, type Socket } from 'socket.io';
 import { v4 as uuidv4 } from 'uuid';
@@ -11,6 +11,15 @@ import {
   MAX_ROOM_MEMBERS,
   WatchPartyState,
 } from './state.js';
+import { AdminAuthManager } from './admin/auth.js';
+import { AdminStore } from './admin/store.js';
+import { LogHub } from './admin/logHub.js';
+import {
+  pushRoomMessage,
+  registerAdminAndConfigRoutes,
+  serializeRoomForAdmin,
+} from './admin/routes.js';
+import type { LogLevel } from './admin/types.js';
 import type {
   ChatMessagePayload,
   CreateRoomPayload,
@@ -43,6 +52,9 @@ export interface WatchPartyServerInstance {
   httpServer: http.Server;
   io: Server;
   state: WatchPartyState;
+  adminAuth: AdminAuthManager;
+  adminStore: AdminStore;
+  logHub: LogHub;
   listen: (port?: number) => Promise<number>;
   close: () => Promise<void>;
 }
@@ -57,9 +69,21 @@ export function createWatchPartyServer(
   const maxPasscodeAttempts = options.maxPasscodeAttempts ?? DEFAULT_MAX_PASSCODE_ATTEMPTS;
 
   const state = new WatchPartyState();
+  const adminAuth = new AdminAuthManager(options.adminAuth);
+  const adminStore = new AdminStore(options.adminStore);
+  const logHub = new LogHub({ maxBuffer: 1000, store: adminStore });
+
+  // Hydrate persistent config & recent error logs from Supabase (or local JSON)
+  adminStore
+    .init()
+    .then(() => logHub.hydrateFromStore())
+    .catch((err) => {
+      console.warn('[WatchPartyServer] AdminStore init error:', err);
+    });
+
   const app = express();
   app.use(cors({ origin: '*' }));
-  app.use(express.json());
+  app.use(express.json({ limit: '512kb' }));
 
   // In-memory ring buffer for Voice Chat & Room diagnostics (readable via GET /api/debug/voice-logs)
   interface VoiceLogEntry {
@@ -70,7 +94,7 @@ export function createWatchPartyServer(
   }
   const MAX_VOICE_LOGS = 250;
   const voiceLogs: VoiceLogEntry[] = [];
-  const logVoice = (roomId: string, event: string, detail: string): void => {
+  const logVoice = (roomId: string, event: string, detail: string, explicitLevel?: LogLevel): void => {
     const entry: VoiceLogEntry = {
       ts: new Date().toISOString(),
       roomId: roomId || '-',
@@ -81,6 +105,17 @@ export function createWatchPartyServer(
     if (voiceLogs.length > MAX_VOICE_LOGS) {
       voiceLogs.shift();
     }
+    const isErrorEvent = event.includes('ERROR') || event.includes('FAIL');
+    const isWarnEvent = event.includes('DROP') || event === 'DISCONNECT';
+    const level: LogLevel = explicitLevel ?? (isErrorEvent ? 'ERROR' : isWarnEvent ? 'WARN' : 'INFO');
+    const serverSource = event.startsWith('ICE_') ? 'turn-ice' : 'voice-chat';
+    logHub.log({
+      server: serverSource,
+      level,
+      event,
+      roomId: roomId && roomId !== '-' ? roomId : undefined,
+      message: detail,
+    });
     console.log(`[VoiceLog] [${entry.ts}] [${entry.roomId}] ${entry.event}: ${entry.detail}`);
   };
 
@@ -203,19 +238,30 @@ export function createWatchPartyServer(
   ];
   let cachedTurnServers: { iceServers: unknown[]; expiresAt: number } | null = null;
 
-  app.get('/api/ice-servers', async (_req, res) => {
+  async function resolveIceServers(forceRefresh = false): Promise<{
+    iceServers: unknown[];
+    source: string;
+    expiresAt: number | null;
+    error?: string;
+  }> {
     const turnKeyId = process.env.CLOUDFLARE_TURN_KEY_ID?.trim();
     const turnApiToken = process.env.CLOUDFLARE_TURN_API_TOKEN?.trim();
 
     if (!turnKeyId || !turnApiToken) {
-      res.json({ iceServers: fallbackIceServers, source: 'stun-fallback' });
-      return;
+      return { iceServers: fallbackIceServers, source: 'stun-fallback', expiresAt: null };
     }
 
     const now = Date.now();
-    if (cachedTurnServers && cachedTurnServers.expiresAt > now) {
-      res.json({ iceServers: cachedTurnServers.iceServers, source: 'cloudflare-cache' });
-      return;
+    if (!forceRefresh && cachedTurnServers && cachedTurnServers.expiresAt > now) {
+      return {
+        iceServers: cachedTurnServers.iceServers,
+        source: 'cloudflare-cache',
+        expiresAt: cachedTurnServers.expiresAt,
+      };
+    }
+
+    if (forceRefresh) {
+      cachedTurnServers = null;
     }
 
     try {
@@ -244,20 +290,24 @@ export function createWatchPartyServer(
 
       if (rawServers.length > 0) {
         const merged = [...rawServers, ...fallbackIceServers];
-        cachedTurnServers = {
-          iceServers: merged,
-          expiresAt: now + 12 * 60 * 60 * 1000, // 12 hours
-        };
+        const expiresAt = now + 12 * 60 * 60 * 1000; // 12 hours
+        cachedTurnServers = { iceServers: merged, expiresAt };
         logVoice('-', 'ICE_SERVERS', `fetched fresh Cloudflare TURN (${rawServers.length} entries)`);
-        res.json({ iceServers: merged, source: 'cloudflare' });
-        return;
+        return { iceServers: merged, source: 'cloudflare', expiresAt };
       }
     } catch (err) {
-      logVoice('-', 'ICE_SERVERS_ERROR', `Cloudflare TURN failed: ${String(err)}`);
+      const errMsg = String(err);
+      logVoice('-', 'ICE_SERVERS_ERROR', `Cloudflare TURN failed: ${errMsg}`, 'ERROR');
       console.warn('[WatchPartyServer] Cloudflare TURN fetch failed, falling back to STUN:', err);
+      return { iceServers: fallbackIceServers, source: 'stun-fallback', expiresAt: null, error: errMsg };
     }
 
-    res.json({ iceServers: fallbackIceServers, source: 'stun-fallback' });
+    return { iceServers: fallbackIceServers, source: 'stun-fallback', expiresAt: null };
+  }
+
+  app.get('/api/ice-servers', async (_req, res) => {
+    const result = await resolveIceServers(false);
+    res.json({ iceServers: result.iceServers, source: result.source });
   });
 
   app.get('/api/rooms/:roomId/info', (req, res) => {
@@ -414,9 +464,22 @@ export function createWatchPartyServer(
     room.memberDisconnectTimers.clear();
   }
 
+  function notifyAdminRoomUpdated(room: WatchPartyRoom): void {
+    if (io.of('/admin').sockets.size === 0) return;
+    io.of('/admin').emit('ADMIN_ROOM_UPDATED', serializeRoomForAdmin(state, room));
+  }
+
+  function notifyAdminRoomRemoved(roomId: string): void {
+    if (io.of('/admin').sockets.size === 0) return;
+    io.of('/admin').emit('ADMIN_ROOM_REMOVED', { roomId });
+  }
+
   function destroyRoom(room: WatchPartyRoom, reason?: string): void {
     clearHostTimer(room);
     clearAllMemberDisconnectTimers(room);
+    if (reason) {
+      io.to(room.roomId).emit('ROOM_CLOSED', { roomId: room.roomId, reason });
+    }
     for (const member of room.members.values()) {
       if (state.userActiveRoomMap.get(member.userId) === room.roomId) {
         state.userActiveRoomMap.delete(member.userId);
@@ -429,11 +492,9 @@ export function createWatchPartyServer(
         }
       }
     }
-    if (reason) {
-      io.to(room.roomId).emit('ROOM_CLOSED', { roomId: room.roomId, reason });
-    }
     room.members.clear();
     state.roomsMap.delete(room.roomId);
+    notifyAdminRoomRemoved(room.roomId);
   }
 
   function removeMemberFromRoom(
@@ -472,7 +533,12 @@ export function createWatchPartyServer(
     }
 
     if (room.members.size === 0) {
-      destroyRoom(room);
+      if (room.isPinned) {
+        room.hostId = 'admin';
+        notifyAdminRoomUpdated(room);
+      } else {
+        destroyRoom(room);
+      }
       return;
     }
 
@@ -483,10 +549,9 @@ export function createWatchPartyServer(
         username: member.username,
         memberCount: room.members.size,
       });
-      io.to(roomId).emit(
-        'NEW_MESSAGE',
-        state.createSystemMessage(roomId, `${member.username} đã rời phòng`)
-      );
+      const leaveMsg = state.createSystemMessage(roomId, `${member.username} đã rời phòng`);
+      pushRoomMessage(room, leaveMsg);
+      io.to(roomId).emit('NEW_MESSAGE', leaveMsg);
     }
 
     if (room.hostId === userId && options.migrateHostImmediately !== false) {
@@ -501,14 +566,18 @@ export function createWatchPartyServer(
           newHostId: nextHost.userId,
           newHostName: nextHost.username,
         });
-        io.to(roomId).emit(
-          'NEW_MESSAGE',
-          state.createSystemMessage(roomId, `${nextHost.username} đã trở thành chủ phòng mới`)
+        const hostMsg = state.createSystemMessage(
+          roomId,
+          `${nextHost.username} đã trở thành chủ phòng mới`
         );
-      } else {
+        pushRoomMessage(room, hostMsg);
+        io.to(roomId).emit('NEW_MESSAGE', hostMsg);
+      } else if (!room.isPinned) {
         destroyRoom(room);
+        return;
       }
     }
+    notifyAdminRoomUpdated(room);
   }
 
   function forceCloseOrLeaveUserRoom(userId: string, existingRoomId: string): void {
@@ -532,8 +601,88 @@ export function createWatchPartyServer(
     }
   }
 
+  // Register Admin Panel REST APIs, Public Config APIs, Log Ingest & Socket.IO `/admin` namespace
+  registerAdminAndConfigRoutes({
+    app,
+    io,
+    state,
+    auth: adminAuth,
+    store: adminStore,
+    logHub,
+    destroyRoom,
+    notifyAdminRoomUpdated,
+    notifyAdminRoomRemoved,
+    logIngestKey: options.logIngestKey,
+    getTurnStatus: () => {
+      const configured = Boolean(
+        process.env.CLOUDFLARE_TURN_KEY_ID?.trim() && process.env.CLOUDFLARE_TURN_API_TOKEN?.trim()
+      );
+      const validCache = Boolean(cachedTurnServers && cachedTurnServers.expiresAt > Date.now());
+      return {
+        configured,
+        usingTurn: configured && validCache,
+        expiresAt: validCache ? cachedTurnServers!.expiresAt : null,
+        serverCount: validCache ? cachedTurnServers!.iceServers.length : fallbackIceServers.length,
+      };
+    },
+    forceRefreshTurn: async () => {
+      const res = await resolveIceServers(true);
+      return {
+        ok: res.source === 'cloudflare' || !res.error,
+        source: res.source,
+        serverCount: res.iceServers.length,
+        expiresAt: res.expiresAt,
+        error: res.error,
+      };
+    },
+  });
+
+  // Periodic metrics broadcast to connected Admin Panel clients
+  const metricsTimer = setInterval(() => {
+    const adminNs = io.of('/admin');
+    if (adminNs.sockets.size === 0) return;
+    const builder = app.locals.__buildAdminOverview as (() => unknown) | undefined;
+    if (builder) {
+      adminNs.emit('ADMIN_METRICS_TICK', builder());
+    }
+  }, options.metricsIntervalMs ?? 5000);
+  metricsTimer.unref?.();
+
+  // Global Express error handler -> streams 500 errors to LogHub
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const message = err instanceof Error ? err.message : String(err);
+    logHub.log({
+      server: 'watch-party',
+      level: 'ERROR',
+      event: 'HTTP_ERROR',
+      message: `${req.method} ${req.path} -> ${message}`,
+      meta: { stack: err instanceof Error ? err.stack : undefined },
+    });
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'INTERNAL_SERVER_ERROR', message: 'Lỗi máy chủ nội bộ' });
+    }
+  });
+
+  function getSocketClientIp(socket: WatchSocket): string {
+    const fwd = socket.handshake.headers['x-forwarded-for'];
+    if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+    return socket.handshake.address || 'unknown';
+  }
+
   io.on('connection', (rawSocket) => {
     const socket = rawSocket as WatchSocket;
+    const clientIp = getSocketClientIp(socket);
+
+    socket.on('error', (err: unknown) => {
+      logHub.log({
+        server: 'watch-party',
+        level: 'ERROR',
+        event: 'SOCKET_ERROR',
+        roomId: socket.data.roomId,
+        userId: socket.data.userId,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
 
     socket.on('GET_LOBBY_ROOMS', (cb?: (res: { rooms: ReturnType<WatchPartyState['getPublicRooms']> }) => void) => {
       const rooms = state.getPublicRooms();
@@ -544,9 +693,21 @@ export function createWatchPartyServer(
     });
 
     socket.on('CREATE_ROOM', (payload: CreateRoomPayload, cb?: (res: any) => void) => {
+      const remoteCfg = adminStore.getRemoteConfig();
+      if (remoteCfg.maintenanceMode || !remoteCfg.features.watchPartyEnabled) {
+        const err = {
+          code: 'MAINTENANCE',
+          message: remoteCfg.maintenanceMessage || 'Watch Party hiện đang bảo trì',
+        };
+        socket.emit('ROOM_ERROR', err);
+        if (typeof cb === 'function') cb({ error: err });
+        return;
+      }
+
       const {
         userId,
         username,
+        platform = 'unknown',
         movieId,
         episodeId,
         movieTitle,
@@ -557,6 +718,17 @@ export function createWatchPartyServer(
         passcode,
         forceCloseOldRoom = false,
       } = payload ?? {};
+
+      const activeBan = adminStore.findActiveBan(userId, clientIp);
+      if (activeBan) {
+        const err = {
+          code: 'BANNED',
+          message: `Bạn đang bị tạm chặn: ${activeBan.reason}`,
+        };
+        socket.emit('ROOM_ERROR', err);
+        if (typeof cb === 'function') cb({ error: err });
+        return;
+      }
 
       if (!userId || !username || !movieId || !roomName) {
         const err = { code: 'INVALID_PAYLOAD', message: 'Missing required room fields' };
@@ -598,12 +770,15 @@ export function createWatchPartyServer(
         userId,
         username,
         socketId: socket.id,
+        platform,
+        ip: clientIp,
         isMuted: true,
         isForceMuted: false,
         isSpeaking: false,
         joinedAt: now,
       };
 
+      const defaultMax = remoteCfg.watchPartyDefaults.defaultMaxMembers || MAX_ROOM_MEMBERS;
       const room: WatchPartyRoom = {
         roomId,
         roomName: roomName.trim(),
@@ -619,12 +794,13 @@ export function createWatchPartyServer(
         isPlaying: false,
         lastUpdatedAt: now,
         stateVersion: 1,
-        maxMembers: MAX_ROOM_MEMBERS,
+        maxMembers: defaultMax,
         members: new Map([[userId, hostMember]]),
         kickedUsers: new Set(),
         failedPasscodeAttempts: new Map(),
         hostDisconnectTimer: null,
         disconnectedHostId: null,
+        recentMessages: [],
         createdAt: now,
       };
 
@@ -644,11 +820,42 @@ export function createWatchPartyServer(
 
       socket.emit('ROOM_CREATED', response);
       if (typeof cb === 'function') cb(response);
+      notifyAdminRoomUpdated(room);
+      logHub.log({
+        server: 'watch-party',
+        level: 'INFO',
+        event: 'ROOM_CREATED',
+        roomId,
+        userId,
+        message: `${username} tạo phòng "${room.roomName}" (${visibility})`,
+      });
     });
 
     socket.on('JOIN_ROOM', (payload: JoinRoomPayload, cb?: (res: any) => void) => {
-      const { userId, username, passcode } = payload ?? {};
+      const remoteCfg = adminStore.getRemoteConfig();
+      if (remoteCfg.maintenanceMode || !remoteCfg.features.watchPartyEnabled) {
+        const err = {
+          code: 'MAINTENANCE',
+          message: remoteCfg.maintenanceMessage || 'Watch Party hiện đang bảo trì',
+        };
+        socket.emit('ROOM_ERROR', err);
+        if (typeof cb === 'function') cb({ error: err });
+        return;
+      }
+
+      const { userId, username, passcode, platform = 'unknown' } = payload ?? {};
       const roomId = payload?.roomId?.trim().toUpperCase();
+
+      const activeBan = adminStore.findActiveBan(userId, clientIp);
+      if (activeBan) {
+        const err = {
+          code: 'BANNED',
+          message: `Bạn đang bị tạm chặn: ${activeBan.reason}`,
+        };
+        socket.emit('ROOM_ERROR', err);
+        if (typeof cb === 'function') cb({ error: err });
+        return;
+      }
 
       if (!userId || !username || !roomId) {
         const err = { code: 'INVALID_PAYLOAD', message: 'Missing userId, username, or roomId' };
@@ -740,6 +947,8 @@ export function createWatchPartyServer(
       if (existingMember) {
         existingMember.socketId = socket.id;
         existingMember.username = username || existingMember.username;
+        if (platform !== 'unknown') existingMember.platform = platform;
+        existingMember.ip = clientIp;
         member = existingMember;
 
         clearMemberDisconnectTimer(room, userId);
@@ -751,12 +960,17 @@ export function createWatchPartyServer(
           userId,
           username,
           socketId: socket.id,
+          platform,
+          ip: clientIp,
           isMuted: true,
           isForceMuted: false,
           isSpeaking: false,
           joinedAt: now,
         };
         room.members.set(userId, member);
+        if (room.hostId === 'admin') {
+          room.hostId = userId;
+        }
       }
 
       state.userActiveRoomMap.set(userId, roomId);
@@ -795,11 +1009,11 @@ export function createWatchPartyServer(
           member,
           memberCount: room.members.size,
         });
-        socket.to(roomId).emit(
-          'NEW_MESSAGE',
-          state.createSystemMessage(roomId, `${username} đã tham gia phòng`)
-        );
+        const joinMsg = state.createSystemMessage(roomId, `${username} đã tham gia phòng`);
+        pushRoomMessage(room, joinMsg);
+        socket.to(roomId).emit('NEW_MESSAGE', joinMsg);
       }
+      notifyAdminRoomUpdated(room);
     });
 
     socket.on('LEAVE_ROOM', (payload?: LeaveRoomPayload) => {
@@ -849,6 +1063,7 @@ export function createWatchPartyServer(
         clientTimestamp: payload.clientTimestamp,
         serverTimestamp: now,
       });
+      notifyAdminRoomUpdated(room);
     });
 
     socket.on('HOST_CHANGE_MOVIE', (payload: HostChangeMoviePayload) => {
@@ -892,10 +1107,10 @@ export function createWatchPartyServer(
       });
 
       const titleLabel = room.movieTitle || room.movieId;
-      io.to(roomId).emit(
-        'NEW_MESSAGE',
-        state.createSystemMessage(roomId, `Chủ phòng đã chuyển sang: ${titleLabel}`)
-      );
+      const changeMsg = state.createSystemMessage(roomId, `Chủ phòng đã chuyển sang: ${titleLabel}`);
+      pushRoomMessage(room, changeMsg);
+      io.to(roomId).emit('NEW_MESSAGE', changeMsg);
+      notifyAdminRoomUpdated(room);
     });
 
     socket.on('HOST_MODERATION', (payload: HostModerationPayload) => {
@@ -1017,6 +1232,7 @@ export function createWatchPartyServer(
           break;
         }
       }
+      notifyAdminRoomUpdated(room);
     });
 
     socket.on('HOST_HEARTBEAT', (payload: HostHeartbeatPayload) => {
@@ -1057,7 +1273,9 @@ export function createWatchPartyServer(
         timestamp: Date.now(),
       };
 
+      pushRoomMessage(room, message);
       io.to(roomId).emit('NEW_MESSAGE', message);
+      notifyAdminRoomUpdated(room);
     });
 
     socket.on('PING_SYNC', (payload: PingSyncPayload, cb?: (res: any) => void) => {
@@ -1101,6 +1319,7 @@ export function createWatchPartyServer(
         isForceMuted: member.isForceMuted,
         isSpeaking: member.isSpeaking,
       });
+      notifyAdminRoomUpdated(room);
     });
 
     socket.on('VOICE_SIGNAL', (payload: VoiceSignalPayload) => {
@@ -1198,6 +1417,7 @@ export function createWatchPartyServer(
         }, viewerDisconnectGraceMs);
         room.memberDisconnectTimers.set(userId, timer);
       }
+      notifyAdminRoomUpdated(room);
     });
   });
 
@@ -1212,6 +1432,7 @@ export function createWatchPartyServer(
   }
 
   function close(): Promise<void> {
+    clearInterval(metricsTimer);
     for (const room of state.roomsMap.values()) {
       clearHostTimer(room);
       clearAllMemberDisconnectTimers(room);
@@ -1229,5 +1450,5 @@ export function createWatchPartyServer(
     });
   }
 
-  return { app, httpServer, io, state, listen, close };
+  return { app, httpServer, io, state, adminAuth, adminStore, logHub, listen, close };
 }

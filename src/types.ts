@@ -1,3 +1,6 @@
+import type { AdminAuthOptions } from './admin/auth.js';
+import type { AdminStoreOptions } from './admin/store.js';
+
 export type RoomVisibility = 'PUBLIC' | 'PRIVATE';
 
 export type PlayerEventType = 'PLAY' | 'PAUSE' | 'SEEK';
@@ -10,6 +13,8 @@ export interface RoomMember {
   userId: string;
   username: string;
   socketId: string;
+  platform?: 'web' | 'android' | 'ios' | 'tv' | 'unknown';
+  ip?: string;
   isMuted: boolean;
   isForceMuted: boolean;
   isSpeaking: boolean;
@@ -44,6 +49,9 @@ export interface WatchPartyRoom {
   hostDisconnectTimer?: NodeJS.Timeout | null;
   disconnectedHostId?: string | null;
   memberDisconnectTimers?: Map<string, NodeJS.Timeout>;
+  isPinned?: boolean;
+  createdByAdmin?: boolean;
+  recentMessages?: ChatMessage[];
   createdAt: number;
 }
 
@@ -112,6 +120,7 @@ export interface ChatMessage {
 export interface CreateRoomPayload {
   userId: string;
   username: string;
+  platform?: 'web' | 'android' | 'ios' | 'tv' | 'unknown';
   movieId: string;
   episodeId?: string;
   movieTitle?: string;
@@ -126,6 +135,7 @@ export interface CreateRoomPayload {
 export interface JoinRoomPayload {
   userId: string;
   username: string;
+  platform?: 'web' | 'android' | 'ios' | 'tv' | 'unknown';
   roomId: string;
   passcode?: string;
 }
@@ -190,4 +200,8 @@ export interface WatchPartyServerOptions {
   passcodeWindowMs?: number;
   passcodeLockMs?: number;
   maxPasscodeAttempts?: number;
+  adminAuth?: AdminAuthOptions;
+  adminStore?: AdminStoreOptions;
+  logIngestKey?: string;
+  metricsIntervalMs?: number;
 }
