@@ -50,7 +50,8 @@ export interface WatchPartyServerInstance {
 export function createWatchPartyServer(
   options: WatchPartyServerOptions = {}
 ): WatchPartyServerInstance {
-  const hostMigrationGraceMs = options.hostMigrationGraceMs ?? DEFAULT_HOST_MIGRATION_GRACE_MS;
+  const hostMigrationGraceMs = options.hostMigrationGraceMs ?? 45_000;
+  const viewerDisconnectGraceMs = options.hostMigrationGraceMs ?? 45_000;
   const passcodeWindowMs = options.passcodeWindowMs ?? DEFAULT_PASSCODE_WINDOW_MS;
   const passcodeLockMs = options.passcodeLockMs ?? DEFAULT_PASSCODE_LOCK_MS;
   const maxPasscodeAttempts = options.maxPasscodeAttempts ?? DEFAULT_MAX_PASSCODE_ATTEMPTS;
@@ -151,8 +152,117 @@ export function createWatchPartyServer(
     res.json(state.serializeRoomInfo(room));
   });
 
+  // Smart Share Invite Landing Page (clickable in Zalo / Messenger / SMS, opens Mobile App or Web)
+  app.get('/join/:roomId', (req, res) => {
+    const rawRoomId = (req.params.roomId || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    const room = rawRoomId ? state.roomsMap.get(rawRoomId) : undefined;
+    const escapeHtml = (s: string) =>
+      s
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const title = room
+      ? `Mời vào phòng "${room.roomName}" — Nét Lích`
+      : `Vào phòng Xem Chung #${rawRoomId} — Nét Lích`;
+    const desc = room
+      ? `Đang chiếu: ${room.movieTitle || 'Phim Xem Chung'} (${room.members.size}/${room.maxMembers} người)`
+      : 'Bấm để mở app Nét Lích và vào phòng Xem Chung ngay!';
+    const poster = room?.posterUrl ? escapeHtml(room.posterUrl) : '';
+    const appDeepLink = `netlich://watch-party/${encodeURIComponent(rawRoomId)}`;
+    const androidIntentLink = `intent://watch-party/${encodeURIComponent(rawRoomId)}#Intent;scheme=netlich;package=com.example.netflix_clone;end`;
+    const webBase = (process.env.WEB_APP_URL || '').trim().replace(/\/+$/, '');
+    const webRoomUrl = webBase ? `${webBase}/watch-party/${encodeURIComponent(rawRoomId)}` : '';
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(title)}</title>
+  <meta property="og:title" content="${escapeHtml(title)}" />
+  <meta property="og:description" content="${escapeHtml(desc)}" />
+  ${poster ? `<meta property="og:image" content="${poster}" />` : ''}
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      background: #0A0A0E;
+      color: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 390px;
+      background: #16161D;
+      border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 18px;
+      padding: 24px 20px;
+      text-align: center;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.6);
+    }
+    .brand { color: #E50914; font-size: 28px; font-weight: 900; letter-spacing: 1px; margin-bottom: 4px; }
+    .sub { color: #A3A3B0; font-size: 12px; letter-spacing: 2px; margin-bottom: 18px; }
+    .poster { width: 120px; height: 170px; object-fit: cover; border-radius: 10px; margin: 0 auto 14px; display: block; }
+    h1 { font-size: 18px; margin-bottom: 6px; }
+    p { color: #B8B8C8; font-size: 13.5px; margin-bottom: 16px; line-height: 1.45; }
+    .code { display: inline-block; background: rgba(229,9,20,0.16); color: #ff5b63; border: 1px solid rgba(229,9,20,0.4); padding: 4px 12px; border-radius: 999px; font-weight: 700; font-size: 13px; margin-bottom: 18px; }
+    .btn {
+      display: block;
+      width: 100%;
+      padding: 13px 16px;
+      border-radius: 12px;
+      text-decoration: none;
+      font-weight: 700;
+      font-size: 14.5px;
+      margin-bottom: 10px;
+    }
+    .btn-primary { background: #E50914; color: #fff; }
+    .btn-secondary { background: #232332; color: #fff; border: 1px solid rgba(255,255,255,0.14); }
+    .hint { color: #7E7E90; font-size: 11.5px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand">Nét Lích</div>
+    <div class="sub">WATCH PARTY</div>
+    ${poster ? `<img class="poster" src="${poster}" alt="Poster" />` : ''}
+    <h1>${escapeHtml(room ? room.roomName : 'Phòng Xem Chung')}</h1>
+    <p>${escapeHtml(desc)}</p>
+    <div class="code">Mã phòng: #${escapeHtml(rawRoomId)}</div>
+    <a id="openAppBtn" class="btn btn-primary" href="${escapeHtml(appDeepLink)}">Mở bằng App Nét Lích</a>
+    ${webRoomUrl ? `<a class="btn btn-secondary" href="${escapeHtml(webRoomUrl)}">Xem ngay trên Web</a>` : ''}
+    <div class="hint">Nếu Zalo không tự mở app, bấm dấu ⋯ góc trên → "Mở bằng trình duyệt" rồi bấm nút đỏ.</div>
+  </div>
+  <script>
+    (function() {
+      var ua = navigator.userAgent || '';
+      var isAndroid = /Android/i.test(ua);
+      var appLink = ${JSON.stringify(appDeepLink)};
+      var intentLink = ${JSON.stringify(androidIntentLink)};
+      var btn = document.getElementById('openAppBtn');
+      if (isAndroid && btn) {
+        btn.href = intentLink;
+      }
+      setTimeout(function() {
+        window.location.href = isAndroid ? intentLink : appLink;
+      }, 250);
+    })();
+  </script>
+</body>
+</html>`);
+  });
+
   const httpServer = http.createServer(app);
   const io = new Server(httpServer, {
+    pingInterval: 25000,
+    pingTimeout: 60000,
     cors: {
       origin: '*',
       methods: ['GET', 'POST'],
@@ -167,8 +277,25 @@ export function createWatchPartyServer(
     room.disconnectedHostId = null;
   }
 
+  function clearMemberDisconnectTimer(room: WatchPartyRoom, userId: string): void {
+    const timer = room.memberDisconnectTimers?.get(userId);
+    if (timer) {
+      clearTimeout(timer);
+      room.memberDisconnectTimers?.delete(userId);
+    }
+  }
+
+  function clearAllMemberDisconnectTimers(room: WatchPartyRoom): void {
+    if (!room.memberDisconnectTimers) return;
+    for (const timer of room.memberDisconnectTimers.values()) {
+      clearTimeout(timer);
+    }
+    room.memberDisconnectTimers.clear();
+  }
+
   function destroyRoom(room: WatchPartyRoom, reason?: string): void {
     clearHostTimer(room);
+    clearAllMemberDisconnectTimers(room);
     for (const member of room.members.values()) {
       if (state.userActiveRoomMap.get(member.userId) === room.roomId) {
         state.userActiveRoomMap.delete(member.userId);
@@ -202,6 +329,7 @@ export function createWatchPartyServer(
     }
 
     const member = room.members.get(userId);
+    clearMemberDisconnectTimer(room, userId);
     if (!member) {
       if (state.userActiveRoomMap.get(userId) === roomId) {
         state.userActiveRoomMap.delete(userId);
@@ -493,6 +621,7 @@ export function createWatchPartyServer(
         existingMember.username = username || existingMember.username;
         member = existingMember;
 
+        clearMemberDisconnectTimer(room, userId);
         if (room.hostId === userId && room.disconnectedHostId === userId) {
           clearHostTimer(room);
         }
@@ -879,10 +1008,24 @@ export function createWatchPartyServer(
           });
         }, hostMigrationGraceMs);
       } else {
-        removeMemberFromRoom(userId, roomId, {
-          migrateHostImmediately: false,
-          notifyLeave: true,
-        });
+        // Viewer disconnected: wait grace period (45s default) for network/proxy reconnect
+        // before kicking them out of the room
+        clearMemberDisconnectTimer(room, userId);
+        if (!room.memberDisconnectTimers) {
+          room.memberDisconnectTimers = new Map();
+        }
+        const disconnectedSocketId = socket.id;
+        const timer = setTimeout(() => {
+          room.memberDisconnectTimers?.delete(userId);
+          if (!state.roomsMap.has(roomId)) return;
+          const current = room.members.get(userId);
+          if (!current || current.socketId !== disconnectedSocketId) return;
+          removeMemberFromRoom(userId, roomId, {
+            migrateHostImmediately: false,
+            notifyLeave: true,
+          });
+        }, viewerDisconnectGraceMs);
+        room.memberDisconnectTimers.set(userId, timer);
       }
     });
   });
@@ -900,6 +1043,7 @@ export function createWatchPartyServer(
   function close(): Promise<void> {
     for (const room of state.roomsMap.values()) {
       clearHostTimer(room);
+      clearAllMemberDisconnectTimers(room);
     }
     state.roomsMap.clear();
     state.userActiveRoomMap.clear();

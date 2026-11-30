@@ -43,6 +43,7 @@ export interface WatchPartyRoom {
   failedPasscodeAttempts: Map<string, PasscodeAttemptRecord>;
   hostDisconnectTimer?: NodeJS.Timeout | null;
   disconnectedHostId?: string | null;
+  memberDisconnectTimers?: Map<string, NodeJS.Timeout>;
   createdAt: number;
 }
 

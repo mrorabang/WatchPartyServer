@@ -94,15 +94,19 @@ describe('WatchPartyServer Integration Tests', () => {
     });
     const privCreated = await privPromise;
 
-    // Public list only contains PUBLIC room and never passcode
+    // Lobby list contains both PUBLIC and PRIVATE rooms and never leaks passcode
     const publicRes = await fetch(`http://127.0.0.1:${port}/api/rooms/public`);
     assert.equal(publicRes.status, 200);
     const publicBody = (await publicRes.json()) as any;
-    assert.equal(publicBody.rooms.length, 1);
-    assert.equal(publicBody.rooms[0].roomId, pubCreated.room.roomId);
-    assert.equal(publicBody.rooms[0].memberCount, 1);
-    assert.equal(publicBody.rooms[0].maxMembers, 5);
-    assert.equal('passcode' in publicBody.rooms[0], false);
+    assert.equal(publicBody.rooms.length, 2);
+    const pubItem = publicBody.rooms.find((r: any) => r.roomId === pubCreated.room.roomId);
+    const privItem = publicBody.rooms.find((r: any) => r.roomId === privCreated.room.roomId);
+    assert.ok(pubItem);
+    assert.ok(privItem);
+    assert.equal(pubItem.memberCount, 1);
+    assert.equal(pubItem.maxMembers, 5);
+    assert.equal('passcode' in pubItem, false);
+    assert.equal('passcode' in privItem, false);
 
     // Private room info returns requiresPasscode: true and never passcode
     const infoRes = await fetch(`http://127.0.0.1:${port}/api/rooms/${privCreated.room.roomId}/info`);
