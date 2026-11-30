@@ -477,7 +477,7 @@ export function createWatchPartyServer(
         userId,
         username,
         socketId: socket.id,
-        isMuted: false,
+        isMuted: true,
         isForceMuted: false,
         isSpeaking: false,
         joinedAt: now,
@@ -630,7 +630,7 @@ export function createWatchPartyServer(
           userId,
           username,
           socketId: socket.id,
-          isMuted: false,
+          isMuted: true,
           isForceMuted: false,
           isSpeaking: false,
           joinedAt: now,
@@ -796,6 +796,7 @@ export function createWatchPartyServer(
             byUserId: userId,
           });
           io.to(roomId).emit('USER_VOICE_STATE', {
+            roomId,
             userId: targetUserId,
             isMuted: true,
             isForceMuted: true,
@@ -812,6 +813,7 @@ export function createWatchPartyServer(
             byUserId: userId,
           });
           io.to(roomId).emit('USER_VOICE_STATE', {
+            roomId,
             userId: targetUserId,
             isMuted: target.isMuted,
             isForceMuted: false,
@@ -953,6 +955,7 @@ export function createWatchPartyServer(
       }
 
       io.to(roomId).emit('USER_VOICE_STATE', {
+        roomId,
         userId: member.userId,
         isMuted: member.isMuted,
         isForceMuted: member.isForceMuted,
