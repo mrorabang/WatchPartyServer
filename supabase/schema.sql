@@ -86,11 +86,45 @@ create table if not exists public.admin_audit_logs (
 create index if not exists idx_admin_audit_logs_ts
   on public.admin_audit_logs (ts desc);
 
+-- 6. Bảng lưu thông tin thiết bị truy cập & hoạt động xem phim gần nhất
+create table if not exists public.admin_devices (
+  device_id text primary key,
+  username text not null default '',
+  platform text not null default 'unknown',
+  device_model text not null default '',
+  app_version text not null default '',
+  ip text not null default '',
+  first_seen_at bigint not null,
+  last_seen_at bigint not null,
+  visit_count integer not null default 1,
+  last_movie_title text not null default '',
+  activity jsonb not null default '{"status":"browsing","updatedAt":0}'::jsonb
+);
+
+create index if not exists idx_admin_devices_last_seen
+  on public.admin_devices (last_seen_at desc);
+
 -- ============================================================
--- Bật RLS (Deny-All cho anon/authenticated; chỉ service_role vượt RLS)
+-- Bật RLS (Deny-All cho anon/authenticated; chỉ cấp quyền cho service_role)
 -- ============================================================
 alter table public.admin_movie_apis enable row level security;
 alter table public.admin_remote_config enable row level security;
 alter table public.admin_error_logs enable row level security;
 alter table public.admin_temp_bans enable row level security;
 alter table public.admin_audit_logs enable row level security;
+alter table public.admin_devices enable row level security;
+
+revoke all on public.admin_movie_apis from anon, authenticated;
+revoke all on public.admin_remote_config from anon, authenticated;
+revoke all on public.admin_error_logs from anon, authenticated;
+revoke all on public.admin_temp_bans from anon, authenticated;
+revoke all on public.admin_audit_logs from anon, authenticated;
+revoke all on public.admin_devices from anon, authenticated;
+
+grant usage on schema public to service_role;
+grant all privileges on table public.admin_movie_apis to service_role;
+grant all privileges on table public.admin_remote_config to service_role;
+grant all privileges on table public.admin_error_logs to service_role;
+grant all privileges on table public.admin_temp_bans to service_role;
+grant all privileges on table public.admin_audit_logs to service_role;
+grant all privileges on table public.admin_devices to service_role;

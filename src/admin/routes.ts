@@ -18,6 +18,13 @@ export interface AdminRoutesDeps {
   destroyRoom: (room: WatchPartyRoom, reason?: string) => void;
   notifyAdminRoomUpdated: (room: WatchPartyRoom) => void;
   notifyAdminRoomRemoved: (roomId: string) => void;
+  notifyAdminDeviceUpdated?: (device: unknown) => void;
+  kickBannedTarget?: (
+    target: string,
+    banType: 'USER_ID' | 'IP',
+    reason: string,
+    expiresAt: number
+  ) => void;
   getTurnStatus: () => {
     configured: boolean;
     usingTurn: boolean;
@@ -463,6 +470,7 @@ export function registerAdminAndConfigRoutes(deps: AdminRoutesDeps): void {
       errors: logHub.getErrorStats(),
       activeBansCount: store.listTempBans().length,
       maintenanceMode: store.getRemoteConfig().maintenanceMode,
+      devices: store.getDeviceStats(),
     };
   }
 
@@ -1018,7 +1026,58 @@ export function registerAdminAndConfigRoutes(deps: AdminRoutesDeps): void {
     }
     const ban = await store.createTempBan(target, banType, durationMinutes, reason);
     store.recordAudit('ADMIN_CREATE_BAN', `${banType}:${target}`, ip, { durationMinutes, reason });
+    deps.kickBannedTarget?.(ban.target, ban.banType, ban.reason, ban.expiresAt);
     res.status(201).json({ ban });
+  });
+
+  // ─── Devices & Live Activity ────────────────────────────────────────────────
+
+  app.get('/api/admin/devices', auth.requireAdminMiddleware, (_req, res) => {
+    res.json({
+      devices: store.listDevices(),
+      stats: store.getDeviceStats(),
+    });
+  });
+
+  app.post('/api/admin/devices/:deviceId/ban', auth.requireAdminMiddleware, async (req, res) => {
+    const ip = extractClientIp(req);
+    const deviceId = paramStr(req.params.deviceId).trim();
+    if (!deviceId) {
+      res.status(400).json({ error: 'INVALID_PAYLOAD', message: 'Thiếu deviceId' });
+      return;
+    }
+    const device = store.getDevice(deviceId);
+    const banType = req.body?.banType === 'IP' ? 'IP' : 'USER_ID';
+    const target = banType === 'IP' ? (device?.ip || '').trim() : deviceId;
+    if (!target || target === 'unknown') {
+      res.status(400).json({ error: 'INVALID_TARGET', message: 'Không xác định được IP/Device ID để chặn' });
+      return;
+    }
+    const durationMinutes = Math.min(525_600, Math.max(1, Number(req.body?.durationMinutes) || 60));
+    const reason = String(req.body?.reason || '').trim() || 'Vi phạm quy định sử dụng';
+
+    const ban = await store.createTempBan(target, banType, durationMinutes, reason);
+    store.recordAudit('ADMIN_BAN_DEVICE', `${banType}:${target}`, ip, {
+      deviceId,
+      username: device?.username,
+      durationMinutes,
+      reason,
+    });
+    deps.kickBannedTarget?.(ban.target, ban.banType, ban.reason, ban.expiresAt);
+    const updatedDevice = store.getDevice(deviceId);
+    if (updatedDevice) deps.notifyAdminDeviceUpdated?.(updatedDevice);
+    res.status(201).json({ ban, device: updatedDevice });
+  });
+
+  app.post('/api/admin/devices/:deviceId/unban', auth.requireAdminMiddleware, async (req, res) => {
+    const ip = extractClientIp(req);
+    const deviceId = paramStr(req.params.deviceId).trim();
+    const device = store.getDevice(deviceId);
+    const removed = await store.unbanDevice(deviceId, device?.ip);
+    store.recordAudit('ADMIN_UNBAN_DEVICE', deviceId, ip, { removed });
+    const updatedDevice = store.getDevice(deviceId);
+    if (updatedDevice) deps.notifyAdminDeviceUpdated?.(updatedDevice);
+    res.json({ ok: true, removed, device: updatedDevice });
   });
 
   app.delete('/api/admin/bans/:id', auth.requireAdminMiddleware, async (req, res) => {
@@ -1063,11 +1122,19 @@ export function registerAdminAndConfigRoutes(deps: AdminRoutesDeps): void {
       .sort((a, b) => Number(b.isPinned) - Number(a.isPinned) || b.createdAt - a.createdAt);
 
     socket.emit('ADMIN_ROOMS_SNAPSHOT', { rooms: snapshot });
+    socket.emit('ADMIN_DEVICES_SNAPSHOT', {
+      devices: store.listDevices(),
+      stats: store.getDeviceStats(),
+    });
     socket.emit('ADMIN_METRICS_TICK', buildOverviewPayload());
 
     socket.on('ADMIN_REQUEST_SNAPSHOT', () => {
       const rooms = Array.from(state.roomsMap.values()).map((r) => serializeRoomForAdmin(state, r));
       socket.emit('ADMIN_ROOMS_SNAPSHOT', { rooms });
+      socket.emit('ADMIN_DEVICES_SNAPSHOT', {
+        devices: store.listDevices(),
+        stats: store.getDeviceStats(),
+      });
       socket.emit('ADMIN_METRICS_TICK', buildOverviewPayload());
     });
   });

@@ -117,6 +117,39 @@ export interface AuditLogEntry {
   ip: string;
 }
 
+export type DevicePlatform = 'web' | 'android' | 'ios' | 'tv' | 'unknown';
+
+export type DeviceActivityStatus = 'browsing' | 'watching' | 'watch_party';
+
+export interface DeviceActivity {
+  status: DeviceActivityStatus;
+  movieSlug?: string;
+  movieTitle?: string;
+  episodeName?: string;
+  posterUrl?: string;
+  currentTimeSec?: number;
+  durationSec?: number;
+  roomId?: string;
+  roomName?: string;
+  updatedAt: number;
+}
+
+export interface DeviceRecord {
+  deviceId: string;
+  username: string;
+  platform: DevicePlatform;
+  deviceModel: string;
+  appVersion?: string;
+  ip: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  visitCount: number;
+  online: boolean;
+  socketId?: string;
+  activity: DeviceActivity;
+  lastMovieTitle?: string;
+}
+
 export interface AdminStoreSnapshot {
   movieApis: MovieApiConfig[];
   remoteConfig: RemoteConfig;

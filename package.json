@@ -1,6 +1,6 @@
 {
   "name": "watch-party-server",
-  "version": "1.0.2",
+  "version": "1.1.1",
   "description": "Watch Party signaling, lobby, room management, sync, chat, and WebRTC voice signaling server",
   "type": "module",
   "main": "dist/index.js",

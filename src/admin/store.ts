@@ -3,6 +3,9 @@ import path from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
 import type {
   AuditLogEntry,
+  DeviceActivity,
+  DevicePlatform,
+  DeviceRecord,
   LogEntry,
   MovieApiConfig,
   MovieApiScope,
@@ -142,6 +145,8 @@ export class AdminStore {
   private remoteConfig: RemoteConfig = createDefaultRemoteConfig();
   private tempBans: TempBanRecord[] = [];
   private auditLogs: AuditLogEntry[] = [];
+  private devices = new Map<string, DeviceRecord>();
+  private deviceSyncTimestamps = new Map<string, number>();
   private supabaseHealthy = false;
   private lastSupabaseError: string | null = null;
   private initialized = false;
@@ -327,6 +332,35 @@ export class AdminStore {
         ip: r.ip || '',
       }));
     }
+
+    // 5. Devices (optional table; ignore if migration not yet run)
+    try {
+      const devRes = await this.supabaseFetch(
+        'admin_devices?select=*&order=last_seen_at.desc&limit=500'
+      );
+      const devRows = (await devRes.json()) as any[];
+      if (Array.isArray(devRows)) {
+        for (const r of devRows) {
+          if (!r?.device_id) continue;
+          this.devices.set(r.device_id, {
+            deviceId: r.device_id,
+            username: r.username || '',
+            platform: (r.platform || 'unknown') as DevicePlatform,
+            deviceModel: r.device_model || '',
+            appVersion: r.app_version || undefined,
+            ip: r.ip || '',
+            firstSeenAt: Number(r.first_seen_at) || Date.now(),
+            lastSeenAt: Number(r.last_seen_at) || Date.now(),
+            visitCount: Number(r.visit_count) || 1,
+            online: false,
+            lastMovieTitle: r.last_movie_title || undefined,
+            activity: r.activity || { status: 'browsing', updatedAt: Number(r.last_seen_at) || 0 },
+          });
+        }
+      }
+    } catch {
+      // Table may not exist yet in Supabase; keep in-memory device tracking functional.
+    }
   }
 
   private rowToMovieApi(r: any): MovieApiConfig {
@@ -420,6 +454,13 @@ export class AdminStore {
       if (Array.isArray(parsed.auditLogs)) {
         this.auditLogs = parsed.auditLogs;
       }
+      if (Array.isArray(parsed.devices)) {
+        for (const d of parsed.devices) {
+          if (d?.deviceId) {
+            this.devices.set(d.deviceId, { ...d, online: false, socketId: undefined });
+          }
+        }
+      }
     } catch (err) {
       console.warn('[AdminStore] Could not read local store file, using defaults:', err);
     }
@@ -430,6 +471,10 @@ export class AdminStore {
     try {
       const dir = path.dirname(this.dataFilePath);
       fs.mkdirSync(dir, { recursive: true });
+      const devicesList = Array.from(this.devices.values())
+        .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+        .slice(0, 500)
+        .map(({ socketId: _s, ...rest }) => rest);
       fs.writeFileSync(
         this.dataFilePath,
         JSON.stringify(
@@ -438,6 +483,7 @@ export class AdminStore {
             remoteConfig: this.remoteConfig,
             tempBans: this.tempBans,
             auditLogs: this.auditLogs,
+            devices: devicesList,
           },
           null,
           2
@@ -740,5 +786,189 @@ export class AdminStore {
     } catch {
       return [];
     }
+  }
+
+  // ─── Devices & Live Activity ────────────────────────────────────────────────
+
+  private persistDevice(device: DeviceRecord, force = false): void {
+    const now = Date.now();
+    const lastSync = this.deviceSyncTimestamps.get(device.deviceId) ?? 0;
+    if (!force && now - lastSync < 20_000) return;
+    this.deviceSyncTimestamps.set(device.deviceId, now);
+
+    this.saveToFile();
+    if (this.mode !== 'supabase') return;
+
+    this.supabaseFetch('admin_devices', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({
+        device_id: device.deviceId,
+        username: device.username,
+        platform: device.platform,
+        device_model: device.deviceModel,
+        app_version: device.appVersion || '',
+        ip: device.ip,
+        first_seen_at: device.firstSeenAt,
+        last_seen_at: device.lastSeenAt,
+        visit_count: device.visitCount,
+        last_movie_title: device.lastMovieTitle || '',
+        activity: device.activity,
+      }),
+    }).catch(() => {});
+  }
+
+  recordDeviceHello(input: {
+    deviceId: string;
+    username?: string;
+    platform?: DevicePlatform;
+    deviceModel?: string;
+    appVersion?: string;
+    ip: string;
+    socketId?: string;
+  }): DeviceRecord {
+    const now = Date.now();
+    const existing = this.devices.get(input.deviceId);
+    const wasOffline = !existing || !existing.online;
+
+    const record: DeviceRecord = {
+      deviceId: input.deviceId,
+      username: (input.username ?? existing?.username ?? '').trim(),
+      platform: input.platform && input.platform !== 'unknown'
+        ? input.platform
+        : existing?.platform ?? 'unknown',
+      deviceModel: (input.deviceModel ?? existing?.deviceModel ?? '').trim() || 'Unknown Device',
+      appVersion: (input.appVersion ?? existing?.appVersion ?? '').trim() || undefined,
+      ip: input.ip || existing?.ip || 'unknown',
+      firstSeenAt: existing?.firstSeenAt ?? now,
+      lastSeenAt: now,
+      visitCount: existing ? existing.visitCount + (wasOffline ? 1 : 0) : 1,
+      online: true,
+      socketId: input.socketId ?? existing?.socketId,
+      lastMovieTitle: existing?.lastMovieTitle,
+      activity: existing?.activity && existing.online
+        ? existing.activity
+        : { status: 'browsing', updatedAt: now },
+    };
+
+    this.devices.set(record.deviceId, record);
+    this.persistDevice(record, true);
+    return record;
+  }
+
+  updateDeviceActivity(
+    deviceId: string,
+    activity: Omit<DeviceActivity, 'updatedAt'>,
+    extra?: { username?: string; ip?: string; socketId?: string }
+  ): DeviceRecord | null {
+    const now = Date.now();
+    let record = this.devices.get(deviceId);
+    if (!record) {
+      record = this.recordDeviceHello({
+        deviceId,
+        username: extra?.username,
+        ip: extra?.ip || 'unknown',
+        socketId: extra?.socketId,
+      });
+    }
+
+    const updatedActivity: DeviceActivity = {
+      ...activity,
+      updatedAt: now,
+    };
+    record.activity = updatedActivity;
+    record.lastSeenAt = now;
+    record.online = true;
+    if (extra?.username !== undefined && extra.username.trim()) {
+      record.username = extra.username.trim();
+    }
+    if (extra?.ip) record.ip = extra.ip;
+    if (extra?.socketId) record.socketId = extra.socketId;
+    if (activity.movieTitle && activity.movieTitle.trim()) {
+      record.lastMovieTitle = activity.movieTitle.trim();
+    }
+
+    this.devices.set(deviceId, record);
+    this.persistDevice(record, activity.status !== 'watching');
+    return record;
+  }
+
+  markDeviceOffline(deviceId: string, socketId?: string): DeviceRecord | null {
+    const record = this.devices.get(deviceId);
+    if (!record) return null;
+    if (socketId && record.socketId && record.socketId !== socketId) {
+      return null;
+    }
+    const now = Date.now();
+    record.online = false;
+    record.socketId = undefined;
+    record.lastSeenAt = now;
+    record.activity = { status: 'browsing', updatedAt: now };
+    this.devices.set(deviceId, record);
+    this.persistDevice(record, true);
+    return record;
+  }
+
+  getDevice(deviceId: string): (DeviceRecord & { activeBan: TempBanRecord | null }) | null {
+    const d = this.devices.get(deviceId);
+    if (!d) return null;
+    return {
+      ...d,
+      activeBan: this.findActiveBan(d.deviceId, d.ip),
+    };
+  }
+
+  listDevices(): Array<DeviceRecord & { activeBan: TempBanRecord | null }> {
+    this.pruneExpiredBans();
+    return Array.from(this.devices.values())
+      .map((d) => ({
+        ...d,
+        activeBan: this.findActiveBan(d.deviceId, d.ip),
+      }))
+      .sort((a, b) => Number(b.online) - Number(a.online) || b.lastSeenAt - a.lastSeenAt);
+  }
+
+  getDeviceStats(): {
+    total: number;
+    online: number;
+    watching: number;
+    watchParty: number;
+    banned: number;
+  } {
+    this.pruneExpiredBans();
+    let online = 0;
+    let watching = 0;
+    let watchParty = 0;
+    let banned = 0;
+    for (const d of this.devices.values()) {
+      if (d.online) {
+        online += 1;
+        if (d.activity.status === 'watching') watching += 1;
+        else if (d.activity.status === 'watch_party') watchParty += 1;
+      }
+      if (this.findActiveBan(d.deviceId, d.ip)) banned += 1;
+    }
+    return {
+      total: this.devices.size,
+      online,
+      watching,
+      watchParty,
+      banned,
+    };
+  }
+
+  async unbanDevice(deviceId: string, ip?: string): Promise<number> {
+    const matching = this.tempBans.filter(
+      (b) =>
+        (b.banType === 'USER_ID' && b.target === deviceId) ||
+        (ip && b.banType === 'IP' && b.target === ip)
+    );
+    let removed = 0;
+    for (const b of matching) {
+      if (await this.deleteTempBan(b.id)) {
+        removed += 1;
+      }
+    }
+    return removed;
   }
 }

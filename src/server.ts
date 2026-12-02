@@ -474,6 +474,46 @@ export function createWatchPartyServer(
     io.of('/admin').emit('ADMIN_ROOM_REMOVED', { roomId });
   }
 
+  function notifyAdminDeviceUpdated(device: unknown): void {
+    if (!device || io.of('/admin').sockets.size === 0) return;
+    io.of('/admin').emit('ADMIN_DEVICE_UPDATED', device);
+  }
+
+  function kickBannedTarget(
+    target: string,
+    banType: 'USER_ID' | 'IP',
+    reason: string,
+    expiresAt: number
+  ): void {
+    for (const rawSock of io.sockets.sockets.values()) {
+      const sock = rawSock as WatchSocket;
+      const sockIp = getSocketClientIp(sock);
+      const match =
+        (banType === 'USER_ID' && sock.data.userId === target) ||
+        (banType === 'IP' && sockIp === target);
+      if (!match) continue;
+
+      sock.emit('USER_BANNED', { reason, expiresAt, banType, target });
+      if (sock.data.userId && sock.data.roomId) {
+        removeMemberFromRoom(sock.data.userId, sock.data.roomId, {
+          migrateHostImmediately: true,
+          notifyLeave: true,
+        });
+      }
+      if (sock.data.userId) {
+        const offline = adminStore.markDeviceOffline(sock.data.userId, sock.id);
+        if (offline) notifyAdminDeviceUpdated(offline);
+      }
+      setTimeout(() => {
+        try {
+          sock.disconnect(true);
+        } catch {
+          // ignore
+        }
+      }, 150);
+    }
+  }
+
   function destroyRoom(room: WatchPartyRoom, reason?: string): void {
     clearHostTimer(room);
     clearAllMemberDisconnectTimers(room);
@@ -612,6 +652,8 @@ export function createWatchPartyServer(
     destroyRoom,
     notifyAdminRoomUpdated,
     notifyAdminRoomRemoved,
+    notifyAdminDeviceUpdated,
+    kickBannedTarget,
     logIngestKey: options.logIngestKey,
     getTurnStatus: () => {
       const configured = Boolean(
@@ -669,9 +711,130 @@ export function createWatchPartyServer(
     return socket.handshake.address || 'unknown';
   }
 
+  app.get('/api/device/status', (req: Request, res: Response) => {
+    const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId.trim() : undefined;
+    const fwd = req.headers['x-forwarded-for'];
+    const reqIp =
+      typeof fwd === 'string' && fwd.trim()
+        ? fwd.split(',')[0].trim()
+        : req.ip || req.socket.remoteAddress || 'unknown';
+    const activeBan = adminStore.findActiveBan(deviceId, reqIp);
+    if (activeBan) {
+      res.json({
+        banned: true,
+        reason: activeBan.reason,
+        expiresAt: activeBan.expiresAt,
+        banType: activeBan.banType,
+      });
+      return;
+    }
+    res.json({ banned: false });
+  });
+
   io.on('connection', (rawSocket) => {
     const socket = rawSocket as WatchSocket;
     const clientIp = getSocketClientIp(socket);
+
+    const ipBan = adminStore.findActiveBan(undefined, clientIp);
+    if (ipBan) {
+      socket.emit('USER_BANNED', {
+        reason: ipBan.reason,
+        expiresAt: ipBan.expiresAt,
+        banType: ipBan.banType,
+        target: ipBan.target,
+      });
+      setTimeout(() => socket.disconnect(true), 150);
+      return;
+    }
+
+    socket.on('DEVICE_HELLO', (payload: any, cb?: (res: any) => void) => {
+      const deviceId = typeof payload?.deviceId === 'string' ? payload.deviceId.trim() : '';
+      if (!deviceId) {
+        if (typeof cb === 'function') cb({ ok: false });
+        return;
+      }
+      socket.data.userId = deviceId;
+      const activeBan = adminStore.findActiveBan(deviceId, clientIp);
+      if (activeBan) {
+        const banPayload = {
+          banned: true,
+          reason: activeBan.reason,
+          expiresAt: activeBan.expiresAt,
+          banType: activeBan.banType,
+        };
+        socket.emit('USER_BANNED', banPayload);
+        if (typeof cb === 'function') cb(banPayload);
+        setTimeout(() => socket.disconnect(true), 150);
+        return;
+      }
+
+      const rawPlatform = String(payload?.platform || 'unknown').toLowerCase();
+      const platform = (
+        ['web', 'android', 'ios', 'tv'].includes(rawPlatform) ? rawPlatform : 'unknown'
+      ) as 'web' | 'android' | 'ios' | 'tv' | 'unknown';
+
+      const device = adminStore.recordDeviceHello({
+        deviceId,
+        username: typeof payload?.username === 'string' ? payload.username : undefined,
+        platform,
+        deviceModel: typeof payload?.deviceModel === 'string' ? payload.deviceModel : undefined,
+        appVersion: typeof payload?.appVersion === 'string' ? payload.appVersion : undefined,
+        ip: clientIp,
+        socketId: socket.id,
+      });
+      notifyAdminDeviceUpdated(adminStore.getDevice(device.deviceId));
+      if (typeof cb === 'function') cb({ ok: true, banned: false });
+    });
+
+    socket.on('DEVICE_ACTIVITY', (payload: any) => {
+      const deviceId =
+        (typeof payload?.deviceId === 'string' ? payload.deviceId.trim() : '') ||
+        socket.data.userId ||
+        '';
+      if (!deviceId) return;
+      socket.data.userId = deviceId;
+
+      const activeBan = adminStore.findActiveBan(deviceId, clientIp);
+      if (activeBan) {
+        socket.emit('USER_BANNED', {
+          reason: activeBan.reason,
+          expiresAt: activeBan.expiresAt,
+          banType: activeBan.banType,
+        });
+        setTimeout(() => socket.disconnect(true), 150);
+        return;
+      }
+
+      const rawStatus = String(payload?.status || 'browsing');
+      const status = (
+        ['browsing', 'watching', 'watch_party'].includes(rawStatus) ? rawStatus : 'browsing'
+      ) as 'browsing' | 'watching' | 'watch_party';
+
+      const updated = adminStore.updateDeviceActivity(
+        deviceId,
+        {
+          status,
+          movieSlug: typeof payload?.movieSlug === 'string' ? payload.movieSlug : undefined,
+          movieTitle: typeof payload?.movieTitle === 'string' ? payload.movieTitle : undefined,
+          episodeName: typeof payload?.episodeName === 'string' ? payload.episodeName : undefined,
+          posterUrl: typeof payload?.posterUrl === 'string' ? payload.posterUrl : undefined,
+          currentTimeSec:
+            typeof payload?.currentTimeSec === 'number' ? Math.max(0, Math.floor(payload.currentTimeSec)) : undefined,
+          durationSec:
+            typeof payload?.durationSec === 'number' ? Math.max(0, Math.floor(payload.durationSec)) : undefined,
+          roomId: typeof payload?.roomId === 'string' ? payload.roomId : undefined,
+          roomName: typeof payload?.roomName === 'string' ? payload.roomName : undefined,
+        },
+        {
+          username: typeof payload?.username === 'string' ? payload.username : undefined,
+          ip: clientIp,
+          socketId: socket.id,
+        }
+      );
+      if (updated) {
+        notifyAdminDeviceUpdated(adminStore.getDevice(updated.deviceId));
+      }
+    });
 
     socket.on('error', (err: unknown) => {
       logHub.log({
@@ -806,6 +969,24 @@ export function createWatchPartyServer(
 
       state.roomsMap.set(roomId, room);
       state.userActiveRoomMap.set(userId, roomId);
+
+      adminStore.recordDeviceHello({
+        deviceId: userId,
+        username,
+        platform,
+        ip: clientIp,
+        socketId: socket.id,
+      });
+      const devAct = adminStore.updateDeviceActivity(userId, {
+        status: 'watch_party',
+        movieSlug: movieId,
+        movieTitle: movieTitle || movieId,
+        episodeName: episodeId,
+        posterUrl,
+        roomId,
+        roomName: room.roomName,
+      });
+      if (devAct) notifyAdminDeviceUpdated(adminStore.getDevice(userId));
 
       socket.data.userId = userId;
       socket.data.username = username;
@@ -1014,6 +1195,24 @@ export function createWatchPartyServer(
         socket.to(roomId).emit('NEW_MESSAGE', joinMsg);
       }
       notifyAdminRoomUpdated(room);
+
+      adminStore.recordDeviceHello({
+        deviceId: userId,
+        username,
+        platform,
+        ip: clientIp,
+        socketId: socket.id,
+      });
+      const devAct = adminStore.updateDeviceActivity(userId, {
+        status: 'watch_party',
+        movieSlug: room.movieId,
+        movieTitle: room.movieTitle || room.movieId,
+        episodeName: room.episodeId,
+        posterUrl: room.posterUrl,
+        roomId: room.roomId,
+        roomName: room.roomName,
+      });
+      if (devAct) notifyAdminDeviceUpdated(adminStore.getDevice(userId));
     });
 
     socket.on('LEAVE_ROOM', (payload?: LeaveRoomPayload) => {
@@ -1025,6 +1224,8 @@ export function createWatchPartyServer(
         migrateHostImmediately: true,
         notifyLeave: true,
       });
+      const devAct = adminStore.updateDeviceActivity(userId, { status: 'browsing' });
+      if (devAct) notifyAdminDeviceUpdated(adminStore.getDevice(userId));
     });
 
     socket.on('PLAYER_EVENT', (payload: PlayerEventPayload) => {
@@ -1111,6 +1312,19 @@ export function createWatchPartyServer(
       pushRoomMessage(room, changeMsg);
       io.to(roomId).emit('NEW_MESSAGE', changeMsg);
       notifyAdminRoomUpdated(room);
+
+      for (const m of room.members.values()) {
+        const devAct = adminStore.updateDeviceActivity(m.userId, {
+          status: 'watch_party',
+          movieSlug: room.movieId,
+          movieTitle: room.movieTitle || room.movieId,
+          episodeName: room.episodeId,
+          posterUrl: room.posterUrl,
+          roomId: room.roomId,
+          roomName: room.roomName,
+        });
+        if (devAct) notifyAdminDeviceUpdated(adminStore.getDevice(m.userId));
+      }
     });
 
     socket.on('HOST_MODERATION', (payload: HostModerationPayload) => {
@@ -1367,6 +1581,10 @@ export function createWatchPartyServer(
     socket.on('disconnect', () => {
       const userId = socket.data.userId;
       const roomId = socket.data.roomId;
+      if (userId) {
+        const offline = adminStore.markDeviceOffline(userId, socket.id);
+        if (offline) notifyAdminDeviceUpdated(adminStore.getDevice(userId));
+      }
       if (!userId || !roomId) return;
 
       const room = state.roomsMap.get(roomId);
