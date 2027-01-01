@@ -497,13 +497,13 @@ describe('WatchPartyServer Integration Tests', () => {
     await delay(250);
     assert.equal(migratedEarly, false, 'Host reconnect should cancel migration timer');
 
-    // Part B: Host disconnects and does NOT reconnect -> migrates to earliest viewer (v1)
+    // Part B: Host disconnects and does NOT reconnect -> migrates to a random remaining viewer (v1 or v2)
     const migratedP = waitForEvent(v1, 'HOST_MIGRATED');
     hostReconnect.disconnect();
     const migrated = await migratedP;
     assert.equal(migrated.oldHostId, 'host');
-    assert.equal(migrated.newHostId, 'v1');
-    assert.equal(migrated.newHostName, 'FirstViewer');
+    assert.ok(['v1', 'v2'].includes(migrated.newHostId));
+    assert.ok(['FirstViewer', 'SecondViewer'].includes(migrated.newHostName));
   });
 
   it('PING_SYNC & CHAT_MESSAGE work as expected', async () => {

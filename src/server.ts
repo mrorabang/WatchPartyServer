@@ -63,8 +63,8 @@ export interface WatchPartyServerInstance {
 export function createWatchPartyServer(
   options: WatchPartyServerOptions = {}
 ): WatchPartyServerInstance {
-  const hostMigrationGraceMs = options.hostMigrationGraceMs ?? 45_000;
-  const viewerDisconnectGraceMs = options.hostMigrationGraceMs ?? 45_000;
+  const hostMigrationGraceMs = options.hostMigrationGraceMs ?? 0;
+  const viewerDisconnectGraceMs = options.viewerDisconnectGraceMs ?? 45_000;
   const passcodeWindowMs = options.passcodeWindowMs ?? DEFAULT_PASSCODE_WINDOW_MS;
   const passcodeLockMs = options.passcodeLockMs ?? DEFAULT_PASSCODE_LOCK_MS;
   const maxPasscodeAttempts = options.maxPasscodeAttempts ?? DEFAULT_MAX_PASSCODE_ATTEMPTS;
@@ -597,7 +597,15 @@ export function createWatchPartyServer(
 
     if (room.hostId === userId && options.migrateHostImmediately !== false) {
       clearHostTimer(room);
-      const nextHost = state.getEarliestRemainingMember(room);
+      const remaining = Array.from(room.members.values());
+      const activePool = remaining.filter(
+        (m) => !room.memberDisconnectTimers?.has(m.userId)
+      );
+      const candidates = activePool.length > 0 ? activePool : remaining;
+      const nextHost =
+        candidates.length > 0
+          ? candidates[Math.floor(Math.random() * candidates.length)]
+          : null;
       if (nextHost) {
         const oldHostId = room.hostId;
         room.hostId = nextHost.userId;
@@ -1693,8 +1701,15 @@ export function createWatchPartyServer(
       );
 
       if (room.hostId === userId) {
-        // Host disconnected: wait grace period (15s default) for reconnect
+        // Mặc định chuyển quyền chủ phòng NGAY LẬP TỨC (graceMs = 0) cho member random khi chủ phòng mất kết nối / tắt app / reload web
         clearHostTimer(room);
+        if (hostMigrationGraceMs <= 0) {
+          removeMemberFromRoom(userId, roomId, {
+            migrateHostImmediately: true,
+            notifyLeave: true,
+          });
+          return;
+        }
         room.disconnectedHostId = userId;
         room.hostDisconnectTimer = setTimeout(() => {
           room.hostDisconnectTimer = null;

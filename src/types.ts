@@ -203,6 +203,7 @@ export interface VoiceSignalPayload {
 
 export interface WatchPartyServerOptions {
   hostMigrationGraceMs?: number;
+  viewerDisconnectGraceMs?: number;
   passcodeWindowMs?: number;
   passcodeLockMs?: number;
   maxPasscodeAttempts?: number;
