@@ -166,6 +166,12 @@ export interface HostModerationPayload {
   action: ModerationAction;
 }
 
+export interface HostUpdateVisibilityPayload {
+  roomId: string;
+  visibility: RoomVisibility;
+  passcode?: string;
+}
+
 export interface HostHeartbeatPayload {
   roomId: string;
   currentTime: number;

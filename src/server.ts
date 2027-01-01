@@ -26,6 +26,7 @@ import type {
   HostChangeMoviePayload,
   HostHeartbeatPayload,
   HostModerationPayload,
+  HostUpdateVisibilityPayload,
   JoinRoomPayload,
   LeaveRoomPayload,
   PingSyncPayload,
@@ -1167,6 +1168,7 @@ export function createWatchPartyServer(
         room: state.serializeRoomForMember(room),
         projectedCurrentTime,
         serverTimestamp: now,
+        isReconnect,
       };
       socket.emit('ROOM_STATE', roomStatePayload);
       if (typeof cb === 'function') cb(roomStatePayload);
@@ -1448,6 +1450,94 @@ export function createWatchPartyServer(
       }
       notifyAdminRoomUpdated(room);
     });
+
+    socket.on(
+      'HOST_UPDATE_VISIBILITY',
+      (payload: HostUpdateVisibilityPayload, cb?: (res: any) => void) => {
+        const userId = socket.data.userId;
+        const roomId = payload?.roomId?.trim().toUpperCase();
+        const nextVisibility = payload?.visibility;
+        const passcode = typeof payload?.passcode === 'string' ? payload.passcode.trim() : '';
+
+        if (!userId || !roomId || (nextVisibility !== 'PUBLIC' && nextVisibility !== 'PRIVATE')) {
+          const err = { code: 'INVALID_PAYLOAD', message: 'Thiếu thông tin chế độ phòng' };
+          socket.emit('ROOM_ERROR', err);
+          if (typeof cb === 'function') cb({ error: err });
+          return;
+        }
+
+        const room = state.roomsMap.get(roomId);
+        if (!room) {
+          const err = { code: 'ROOM_NOT_FOUND', message: 'Phòng không tồn tại' };
+          socket.emit('ROOM_ERROR', err);
+          if (typeof cb === 'function') cb({ error: err });
+          return;
+        }
+
+        if (room.hostId !== userId) {
+          const err = {
+            code: 'NOT_HOST',
+            message: 'Chỉ chủ phòng mới có thể chuyển đổi chế độ phòng',
+          };
+          socket.emit('ROOM_ERROR', err);
+          if (typeof cb === 'function') cb({ error: err });
+          return;
+        }
+
+        if (nextVisibility === 'PRIVATE') {
+          if (!PASSCODE_REGEX.test(passcode)) {
+            const err = {
+              code: 'INVALID_PASSCODE_FORMAT',
+              message: 'Mã PIN phải gồm đúng 4 chữ số',
+            };
+            socket.emit('ROOM_ERROR', err);
+            if (typeof cb === 'function') cb({ error: err });
+            return;
+          }
+          room.visibility = 'PRIVATE';
+          room.passcode = passcode;
+        } else {
+          room.visibility = 'PUBLIC';
+          room.passcode = undefined;
+        }
+
+        room.failedPasscodeAttempts.clear();
+        room.stateVersion += 1;
+        const now = Date.now();
+
+        const visibilityPayload = {
+          roomId,
+          visibility: room.visibility,
+          requiresPasscode: room.visibility === 'PRIVATE',
+          stateVersion: room.stateVersion,
+          serverTimestamp: now,
+        };
+
+        io.to(roomId).emit('ROOM_VISIBILITY_CHANGED', visibilityPayload);
+
+        const sysText =
+          room.visibility === 'PRIVATE'
+            ? 'Chủ phòng đã chuyển phòng sang Riêng tư (đã cài mã PIN & bật kho phim 18+)'
+            : 'Chủ phòng đã chuyển phòng sang Công khai';
+        const sysMsg = state.createSystemMessage(roomId, sysText);
+        pushRoomMessage(room, sysMsg);
+        io.to(roomId).emit('NEW_MESSAGE', sysMsg);
+
+        notifyAdminRoomUpdated(room);
+        logHub.log({
+          server: 'watch-party',
+          level: 'INFO',
+          event: 'ROOM_VISIBILITY_CHANGED',
+          roomId,
+          userId,
+          message: `Phòng "${room.roomName}" chuyển sang ${room.visibility}`,
+        });
+
+        if (typeof cb === 'function') {
+          cb({ ok: true, ...visibilityPayload });
+        }
+      }
+    );
 
     socket.on('HOST_HEARTBEAT', (payload: HostHeartbeatPayload) => {
       const userId = socket.data.userId;

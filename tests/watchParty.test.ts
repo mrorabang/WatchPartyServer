@@ -69,6 +69,7 @@ describe('WatchPartyServer Integration Tests', () => {
     assert.equal(health.status, 'ok');
     assert.equal(health.activeRooms, 0);
 
+    const baseUrl = `http://127.0.0.1:${port}`;
     const host = await spawnClient();
     const pubPromise = waitForEvent(host, 'ROOM_CREATED');
     host.emit('CREATE_ROOM', {
@@ -121,6 +122,7 @@ describe('WatchPartyServer Integration Tests', () => {
   });
 
   it('Edge Case 1: 1-room-per-user (ALREADY_HAS_ROOM, forceCloseOldRoom, auto-leave on JOIN_ROOM)', async () => {
+    const baseUrl = `http://127.0.0.1:${port}`;
     const host = await spawnClient();
     const viewer = await spawnClient();
 
@@ -198,6 +200,7 @@ describe('WatchPartyServer Integration Tests', () => {
   });
 
   it('Edge Case 2: 5-member limit + private passcode + rate limiting (>5 wrong attempts -> 60s lock)', async () => {
+    const baseUrl = `http://127.0.0.1:${port}`;
     const host = await spawnClient();
     const createdPromise = waitForEvent(host, 'ROOM_CREATED');
     host.emit('CREATE_ROOM', {
@@ -274,6 +277,7 @@ describe('WatchPartyServer Integration Tests', () => {
   });
 
   it('Edge Case 3: Host moderation (MUTE_MIC, UNMUTE_MIC, KICK, TRANSFER_HOST) & voice signaling', async () => {
+    const baseUrl = `http://127.0.0.1:${port}`;
     const host = await spawnClient();
     const v1 = await spawnClient();
     const v2 = await spawnClient();
@@ -354,6 +358,7 @@ describe('WatchPartyServer Integration Tests', () => {
   });
 
   it('Edge Case 4: Zero-disruption late join (unicast ROOM_STATE with projectedCurrentTime, no PAUSE/SEEK to existing)', async () => {
+    const baseUrl = `http://127.0.0.1:${port}`;
     const host = await spawnClient();
     const existingViewer = await spawnClient();
     const lateJoiner = await spawnClient();
@@ -407,6 +412,7 @@ describe('WatchPartyServer Integration Tests', () => {
   });
 
   it('Edge Case 5: HOST_CHANGE_MOVIE resets savedTime=0, isPlaying=true, broadcasts MOVIE_CHANGED + system message', async () => {
+    const baseUrl = `http://127.0.0.1:${port}`;
     const host = await spawnClient();
     const viewer = await spawnClient();
 
@@ -450,6 +456,7 @@ describe('WatchPartyServer Integration Tests', () => {
   });
 
   it('Edge Case 6: Host disconnect migration (grace period cancel on reconnect, migrate on timeout)', async () => {
+    const baseUrl = `http://127.0.0.1:${port}`;
     const host = await spawnClient();
     const v1 = await spawnClient();
     const v2 = await spawnClient();
@@ -500,6 +507,7 @@ describe('WatchPartyServer Integration Tests', () => {
   });
 
   it('PING_SYNC & CHAT_MESSAGE work as expected', async () => {
+    const baseUrl = `http://127.0.0.1:${port}`;
     const host = await spawnClient();
     const createdP = waitForEvent(host, 'ROOM_CREATED');
     host.emit('CREATE_ROOM', {
@@ -524,5 +532,92 @@ describe('WatchPartyServer Integration Tests', () => {
     assert.equal(msg.type, 'TEXT');
     assert.equal(msg.content, 'Hello Watch Party!');
     assert.equal(msg.senderName, 'Host');
+  });
+
+  it('HOST_UPDATE_VISIBILITY switches PUBLIC <-> PRIVATE with PIN validation and syncs private 18+ API access', async () => {
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const host = await spawnClient();
+    const viewer = await spawnClient();
+    const lateJoiner = await spawnClient();
+
+    const createdP = waitForEvent(host, 'ROOM_CREATED');
+    host.emit('CREATE_ROOM', {
+      userId: 'vis-host',
+      username: 'Host',
+      movieId: 'm1',
+      roomName: 'Toggle Room',
+      visibility: 'PUBLIC',
+    });
+    const roomId = (await createdP).room.roomId;
+
+    const viewerStateP = waitForEvent(viewer, 'ROOM_STATE');
+    viewer.emit('JOIN_ROOM', { userId: 'vis-viewer', username: 'Viewer', roomId });
+    const viewerState = await viewerStateP;
+    assert.equal(viewerState.isReconnect, false);
+
+    // Non-host cannot change visibility
+    const nonHostErrP = waitForEvent(viewer, 'ROOM_ERROR');
+    viewer.emit('HOST_UPDATE_VISIBILITY', { roomId, visibility: 'PRIVATE', passcode: '1234' });
+    const nonHostErr = await nonHostErrP;
+    assert.equal(nonHostErr.code, 'NOT_HOST');
+
+    // Switching PUBLIC -> PRIVATE without valid 4-digit PIN fails
+    const badPinErrP = waitForEvent(host, 'ROOM_ERROR');
+    host.emit('HOST_UPDATE_VISIBILITY', { roomId, visibility: 'PRIVATE', passcode: '12' });
+    const badPinErr = await badPinErrP;
+    assert.equal(badPinErr.code, 'INVALID_PASSCODE_FORMAT');
+
+    // Public room cannot access private 18+ movie API endpoint
+    const blockedResp = await fetch(
+      `${baseUrl}/api/config/movie-apis/private?roomId=${encodeURIComponent(roomId)}`
+    );
+    assert.equal(blockedResp.status, 403);
+
+    // Host switches PUBLIC -> PRIVATE with valid 4-digit PIN
+    const visChangedHostP = waitForEvent(host, 'ROOM_VISIBILITY_CHANGED');
+    const visChangedViewerP = waitForEvent(viewer, 'ROOM_VISIBILITY_CHANGED');
+    host.emit('HOST_UPDATE_VISIBILITY', { roomId, visibility: 'PRIVATE', passcode: '5678' });
+    const [hostVis, viewerVis] = await Promise.all([visChangedHostP, visChangedViewerP]);
+    assert.equal(hostVis.visibility, 'PRIVATE');
+    assert.equal(hostVis.requiresPasscode, true);
+    assert.equal(viewerVis.visibility, 'PRIVATE');
+    assert.equal(viewerVis.passcode, undefined, 'Passcode must never be leaked in broadcast');
+
+    // Private 18+ API endpoint is now unlocked for this room
+    const allowedResp = await fetch(
+      `${baseUrl}/api/config/movie-apis/private?roomId=${encodeURIComponent(roomId)}`
+    );
+    assert.equal(allowedResp.status, 200);
+
+    // New viewer joining now must provide the new PIN
+    const wrongPinP = waitForEvent(lateJoiner, 'ROOM_ERROR');
+    lateJoiner.emit('JOIN_ROOM', { userId: 'vis-late', username: 'Late', roomId, passcode: '0000' });
+    const wrongPin = await wrongPinP;
+    assert.equal(wrongPin.code, 'INVALID_PASSCODE');
+
+    // Host switches PRIVATE -> PUBLIC without needing a passcode
+    const pubChangedP = waitForEvent(viewer, 'ROOM_VISIBILITY_CHANGED');
+    host.emit('HOST_UPDATE_VISIBILITY', { roomId, visibility: 'PUBLIC' });
+    const pubVis = await pubChangedP;
+    assert.equal(pubVis.visibility, 'PUBLIC');
+    assert.equal(pubVis.requiresPasscode, false);
+
+    // Private 18+ API endpoint is blocked again
+    const blockedAgainResp = await fetch(
+      `${baseUrl}/api/config/movie-apis/private?roomId=${encodeURIComponent(roomId)}`
+    );
+    assert.equal(blockedAgainResp.status, 403);
+
+    // Late joiner can now join without PIN
+    const lateJoinP = waitForEvent(lateJoiner, 'ROOM_STATE');
+    lateJoiner.emit('JOIN_ROOM', { userId: 'vis-late', username: 'Late', roomId });
+    const lateState = await lateJoinP;
+    assert.equal(lateState.room.visibility, 'PUBLIC');
+
+    // Reconnect flag is set when an existing member rejoins
+    const rejoinP = waitForEvent(viewer, 'ROOM_STATE');
+    viewer.emit('JOIN_ROOM', { userId: 'vis-viewer', username: 'Viewer', roomId });
+    const rejoinState = await rejoinP;
+    assert.equal(rejoinState.isReconnect, true);
   });
 });
