@@ -33,6 +33,10 @@ export function validateSafeExternalUrl(rawUrl: string): { ok: true; url: URL } 
 
 function buildProbeUrl(api: MovieApiConfig): string {
   const base = api.baseUrl.replace(/\/+$/, '');
+  if (api.adapterType === 'maccms_vod') {
+    const sep = base.includes('?') ? '&' : '?';
+    return `${base}${sep}ac=detail&pg=1`;
+  }
   if (api.scope === 'PRIVATE_18PLUS' || api.adapterType === 'topxx_v1') {
     const latestPath = api.endpoints?.latest || '/movies/latest';
     const sep = latestPath.includes('?') ? '&' : '?';
@@ -57,6 +61,7 @@ function extractSamples(body: any): { count: number; titles: string[] } {
     .slice(0, 3)
     .map((item: any) => {
       if (!item || typeof item !== 'object') return '';
+      if (typeof item.vod_name === 'string' && item.vod_name.trim()) return item.vod_name.trim();
       if (typeof item.name === 'string' && item.name.trim()) return item.name.trim();
       if (typeof item.title === 'string' && item.title.trim()) return item.title.trim();
       if (Array.isArray(item.trans)) {

@@ -12,6 +12,7 @@ import {
   WatchPartyState,
 } from './state.js';
 import { AdminAuthManager } from './admin/auth.js';
+import { validateSafeExternalUrl } from './admin/movieApiTester.js';
 import { AdminStore } from './admin/store.js';
 import { LogHub } from './admin/logHub.js';
 import {
@@ -223,6 +224,63 @@ export function createWatchPartyServer(
         message: String(err),
         embedUrl: rawUrl,
       });
+    }
+  });
+
+  // CORS JSON proxy for MacCMS v10 18+ VOD sources (155api, lbapi9, apidanaizi, slapibf, etc.)
+  // Video streams (.m3u8) are played directly from their CDNs (which send Access-Control-Allow-Origin: *).
+  app.get('/api/adult/maccms-proxy', async (req, res) => {
+    const rawBase = (req.query.base as string | undefined)?.trim() || '';
+    if (!rawBase) {
+      res.status(400).json({ error: 'MISSING_BASE' });
+      return;
+    }
+
+    const check = validateSafeExternalUrl(rawBase);
+    if (!check.ok) {
+      res.status(403).json({ error: 'FORBIDDEN_URL', message: check.error });
+      return;
+    }
+
+    if (!check.url.pathname.toLowerCase().includes('provide/vod')) {
+      res.status(403).json({ error: 'UNSUPPORTED_ENDPOINT' });
+      return;
+    }
+
+    const upstream = new URL(check.url.toString());
+    const allowedParams = ['ac', 'pg', 'wd', 't', 'ids', 'h'];
+    for (const key of allowedParams) {
+      const val = (req.query[key] as string | undefined)?.trim();
+      if (val) upstream.searchParams.set(key, val);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const upstreamResp = await fetch(upstream.toString(), {
+        method: 'GET',
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json, text/plain, */*',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        },
+      });
+      if (!upstreamResp.ok) {
+        res.status(502).json({ error: `UPSTREAM_${upstreamResp.status}` });
+        return;
+      }
+      const text = await upstreamResp.text();
+      try {
+        const json = JSON.parse(text);
+        res.json(json);
+      } catch {
+        res.status(502).json({ error: 'INVALID_UPSTREAM_JSON' });
+      }
+    } catch (err) {
+      res.status(502).json({ error: 'PROXY_FAILED', message: String(err) });
+    } finally {
+      clearTimeout(timer);
     }
   });
 

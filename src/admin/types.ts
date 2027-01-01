@@ -5,6 +5,7 @@ export type MovieApiAdapterType =
   | 'ophim_v1'
   | 'nguonc'
   | 'topxx_v1'
+  | 'maccms_vod'
   | 'avdb_v1'
   | 'custom';
 
