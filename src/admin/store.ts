@@ -340,12 +340,28 @@ export class AdminStore {
     }
   }
 
+  private getMissingDefaultMacCmsApis(): MovieApiConfig[] {
+    const hasAnyMacCms = this.movieApis.some((a) => a.adapterType === 'maccms_vod');
+    if (hasAnyMacCms) return [];
+    const existingIds = new Set(this.movieApis.map((a) => a.id));
+    return createDefaultMovieApis().filter(
+      (def) => def.adapterType === 'maccms_vod' && !existingIds.has(def.id)
+    );
+  }
+
   private async hydrateFromSupabase(): Promise<void> {
     // 1. Movie APIs
     const apisRes = await this.supabaseFetch('admin_movie_apis?select=*&order=priority.asc');
     const apiRows = (await apisRes.json()) as any[];
     if (Array.isArray(apiRows) && apiRows.length > 0) {
       this.movieApis = apiRows.map(this.rowToMovieApi);
+      const missingMacCms = this.getMissingDefaultMacCmsApis();
+      if (missingMacCms.length > 0) {
+        for (const api of missingMacCms) {
+          this.movieApis.push(api);
+          await this.upsertMovieApiInSupabase(api);
+        }
+      }
     } else {
       // Seed defaults into Supabase
       for (const api of this.movieApis) {
@@ -521,6 +537,11 @@ export class AdminStore {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed.movieApis) && parsed.movieApis.length > 0) {
         this.movieApis = parsed.movieApis;
+        const missingMacCms = this.getMissingDefaultMacCmsApis();
+        if (missingMacCms.length > 0) {
+          this.movieApis.push(...missingMacCms);
+          this.saveToFile();
+        }
       }
       if (parsed.remoteConfig) {
         this.remoteConfig = {
